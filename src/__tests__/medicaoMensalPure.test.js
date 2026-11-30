@@ -7,7 +7,7 @@ import {
   buildItensMedicao, listarTarefasForaDoMes, computeArvoreMedicao, computeTotaisMedicao,
   gruposParaNivel, buildSnapshotFechamento, hidratarSnapshot, computeDisciplinaInfo,
   computeArvoreForaDoMes, computeResumo, validarAbertura, validarFechamento, detectarDefasagem,
-  mesesDaMedicao, mesesDoSeletor, mergePercMedido, ordenarPavimentos, chavePavimento, previstoDefasado,
+  mesesDaMedicao, mesesDoSeletor, avaliarInicioMedicao, mergePercMedido, ordenarPavimentos, chavePavimento, previstoDefasado,
   LIMITE_ANOTACAO, normalizarAnotacao, linhasDaAnotacao,
   PALETA_ANOTACAO, lerAnotacao, escreverAnotacao, textoPuroDaAnotacao, anotacaoTemFormato,
   quebrarRunsEmLinhas, siRicoDoExcel, aplicarTextoRicoNoXlsx,
@@ -546,6 +546,81 @@ describe('mesesDoSeletor: meses antes do início não aparecem na lista', () => 
     mesesDoSeletor(months, '2026-09', { '2026-08': 'fechada' });
     expect(months).toEqual(copia);
     expect(keys(mesesDaMedicao(months, '2026-09'))).toEqual(['2026-09', '2026-10']);
+  });
+});
+
+describe('avaliarInicioMedicao: o que impede de mudar o início da medição', () => {
+  // Cronograma de jan a abr/2026; o caso real da obra PULSE tinha uma medição aberta em
+  // set/2025, mês que o cronograma atual não tem mais.
+  const months = [{ key: '2026-01' }, { key: '2026-02' }, { key: '2026-03' }, { key: '2026-04' }];
+  const orfa = { mes_referencia: '2025-09', status: 'rascunho' };
+  const meses = (l) => l.map(m => m.mes);
+
+  it('sem nenhuma medição, nada impede em nenhuma escolha', () => {
+    expect(avaliarInicioMedicao({ escolha: '', mesInicial: null, mesesComMedicao: [], months }).impedem).toEqual([]);
+    expect(avaliarInicioMedicao({ escolha: '2026-03', mesInicial: null, mesesComMedicao: [], months }).impedem).toEqual([]);
+  });
+
+  it('não bloqueia quando a escolha é o que já vale (sem mudança), mesmo com medição na obra', () => {
+    // Era o aviso vermelho falso: o modal abre em "Primeiro mês do cronograma" (início null) e
+    // a obra tem medição, mas nada está sendo alterado.
+    const r = avaliarInicioMedicao({ escolha: '', mesInicial: null, mesesComMedicao: [orfa], months });
+    expect(r.semMudanca).toBe(true);
+    expect(r.impedem).toEqual([]);
+    expect(r.voltandoAoCronograma).toBe(false);
+    const r2 = avaliarInicioMedicao({ escolha: '2026-02', mesInicial: '2026-02', mesesComMedicao: [{ mes_referencia: '2026-02', status: 'fechada' }], months });
+    expect(r2.semMudanca).toBe(true);
+    expect(r2.impedem).toEqual([]);
+  });
+
+  it('proteção mantida: início num mês bloqueia se existe medição ANTES dele', () => {
+    const l = [{ mes_referencia: '2026-01', status: 'fechada' }, { mes_referencia: '2026-03', status: 'rascunho' }];
+    expect(meses(avaliarInicioMedicao({ escolha: '2026-02', mesInicial: null, mesesComMedicao: l, months }).impedem)).toEqual(['2026-01']);
+    expect(meses(avaliarInicioMedicao({ escolha: '2026-04', mesInicial: null, mesesComMedicao: l, months }).impedem)).toEqual(['2026-01', '2026-03']);
+  });
+
+  it('medição no próprio mês escolhido ou depois dele não impede', () => {
+    const l = [{ mes_referencia: '2026-02', status: 'rascunho' }, { mes_referencia: '2026-03', status: 'aprovada' }];
+    expect(avaliarInicioMedicao({ escolha: '2026-02', mesInicial: null, mesesComMedicao: l, months }).impedem).toEqual([]);
+  });
+
+  it('proteção mantida: voltar ao primeiro mês do cronograma bloqueia se há qualquer medição', () => {
+    const l = [{ mes_referencia: '2026-03', status: 'rascunho' }];
+    const r = avaliarInicioMedicao({ escolha: '', mesInicial: '2026-03', mesesComMedicao: l, months });
+    expect(r.voltandoAoCronograma).toBe(true);
+    expect(meses(r.impedem)).toEqual(['2026-03']);
+    // sem medição nenhuma, voltar é livre
+    expect(avaliarInicioMedicao({ escolha: '', mesInicial: '2026-03', mesesComMedicao: [], months }).impedem).toEqual([]);
+  });
+
+  it('o caso da PULSE: medição só em mês fora do cronograma é nomeada, e continua impedindo (a RPC conta toda linha)', () => {
+    const r = avaliarInicioMedicao({ escolha: '2026-03', mesInicial: null, mesesComMedicao: [orfa], months });
+    expect(r.impedem).toEqual([{ mes: '2025-09', status: 'rascunho', foraDoCronograma: true }]);
+    expect(meses(r.foraDoCronograma)).toEqual(['2025-09']);
+  });
+
+  it('foraDoCronograma lista só os meses sem correspondência no cronograma, em ordem', () => {
+    const l = [
+      { mes_referencia: '2026-02', status: 'fechada' },
+      { mes_referencia: '2027-05', status: 'rascunho' },
+      { mes_referencia: '2025-09', status: 'rascunho' },
+    ];
+    const r = avaliarInicioMedicao({ escolha: '', mesInicial: null, mesesComMedicao: l, months });
+    expect(meses(r.foraDoCronograma)).toEqual(['2025-09', '2027-05']);
+  });
+
+  it('não depende da ordem em que o banco devolveu os meses e não altera a lista recebida', () => {
+    const l = [{ mes_referencia: '2026-03', status: 'fechada' }, { mes_referencia: '2026-01', status: 'fechada' }];
+    const copia = [...l];
+    const r = avaliarInicioMedicao({ escolha: '2026-04', mesInicial: null, mesesComMedicao: l, months });
+    expect(meses(r.impedem)).toEqual(['2026-01', '2026-03']);
+    expect(l).toEqual(copia);
+  });
+
+  it('tolera lista ainda não carregada (sem argumentos opcionais)', () => {
+    expect(avaliarInicioMedicao({ escolha: '2026-02', mesInicial: null })).toEqual({
+      semMudanca: false, impedem: [], voltandoAoCronograma: false, foraDoCronograma: [],
+    });
   });
 });
 

@@ -638,6 +638,40 @@ export function mesesDoSeletor(months, mesInicial, statusPorMes = {}) {
   return months.filter(m => m.key >= mesInicial || !!statusPorMes[m.key]);
 }
 
+// Regra do modal "Início da medição": o que impede de mudar o mês em que a medição começa.
+// Espelha a RPC definir_medicao_mes_inicial (migration 20260928000001): com início escolhido,
+// nenhuma medição pode existir ANTES dele; voltando ao primeiro mês do cronograma ('' / null),
+// nenhuma pode existir. Conta TODA linha de medicoes_mensais da obra (aberta, fechada ou
+// aprovada) porque é isso que a RPC conta: se a tela liberasse mais do que ela, o Salvar falharia
+// depois com a mensagem crua do banco.
+//
+// Só há bloqueio quando a escolha MUDA o início atual. Escolher de novo o que já vale (ex.:
+// "Primeiro mês do cronograma" numa obra sem início definido) não altera nada, então não há o que
+// proteger. Antes o aviso vermelho aparecia assim que o modal abria, em qualquer obra com medição.
+//
+// `foraDoCronograma`: meses com medição que o cronograma ATUAL não tem (ex.: o cronograma foi
+// reprogramado depois de a medição ser aberta). Esses meses não aparecem no seletor da tela, então
+// a pessoa não tem como ver nem excluir essa medição, e por isso a tela precisa nomeá-la em vez
+// de só dizer que "existe medição".
+export function avaliarInicioMedicao({ escolha, mesInicial, mesesComMedicao = [], months = [] }) {
+  const novo = escolha || null;
+  const atual = mesInicial || null;
+  const noCronograma = new Set(months.map(m => m.key));
+  // "AAAA-MM" ordena como string; não depende da ordem que veio do banco.
+  const todas = mesesComMedicao
+    .filter(m => m && m.mes_referencia)
+    .map(m => ({ mes: m.mes_referencia, status: m.status, foraDoCronograma: !noCronograma.has(m.mes_referencia) }))
+    .sort((a, b) => (a.mes < b.mes ? -1 : a.mes > b.mes ? 1 : 0));
+  const semMudanca = novo === atual;
+  return {
+    semMudanca,
+    // Voltar ao primeiro mês do cronograma: qualquer medição impede. Início em um mês: as anteriores a ele.
+    impedem: semMudanca ? [] : todas.filter(m => (novo ? m.mes < novo : true)),
+    voltandoAoCronograma: !novo && !semMudanca,
+    foraDoCronograma: todas.filter(m => m.foraDoCronograma),
+  };
+}
+
 // Bloqueia a abertura se alguma folha com término num mês anterior a mesRefKey ainda não
 // chegou a 100% de avanço — abrir o mês seguinte com pendência do passado escondia que a
 // tarefa precisa ser reprogramada. Só folhas (grupo é média dos filhos, não é reprogramável)
