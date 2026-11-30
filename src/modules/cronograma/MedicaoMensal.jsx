@@ -24,7 +24,7 @@ import {
   fmtPct100, computeDisciplinaInfo, buildItensMedicao, listarTarefasForaDoMes,
   parsePercInput, derivarStatus, computeArvoreMedicao, gruposParaNivel, computeTotaisMedicao,
   computeResumo, validarFechamento, validarAbertura, mergePercMedido, buildSnapshotFechamento,
-  hidratarSnapshot, computeArvoreForaDoMes, detectarDefasagem, mesesDaMedicao, mesesDoSeletor, ordenarPavimentos, chavePavimento,
+  hidratarSnapshot, computeArvoreForaDoMes, detectarDefasagem, mesesDaMedicao, mesesDoSeletor, avaliarInicioMedicao, ordenarPavimentos, chavePavimento,
   aplicarAlteracoes, previstoDefasado, LIMITE_ANOTACAO, normalizarAnotacao, linhasDaAnotacao,
   lerAnotacao, textoPuroDaAnotacao, anotacaoTemFormato, quebrarRunsEmLinhas, siRicoDoExcel, aplicarTextoRicoNoXlsx,
   linhasPrevistoDefasado, ehDuploCliqueNaLinha, lerMemoriaMedicao, gravarMemoriaMedicao, escolherMesDaMedicao,
@@ -130,17 +130,23 @@ function ModalReabrirMedicao({ mesRefKey, salvando, onClose, onConfirmar }) {
   );
 }
 
+// Nome do estado da medição como a tela fala (o banco guarda 'rascunho' para a medição aberta).
+const STATUS_MEDICAO_TEXTO = { rascunho: 'aberta', fechada: 'fechada', aprovada: 'aprovada' };
+const textoMesComStatus = (m) => `${mesLabel(m.mes)} (${STATUS_MEDICAO_TEXTO[m.status] || m.status || 'sem estado'})`;
+
 // Define a partir de qual mês a medição da obra começa. Os meses anteriores saem da
 // cadeia de aprovação — pensado pra lançamento retroativo, em que os primeiros meses
 // do cronograma nunca vão ter medição. Não deixa escolher um mês que esconderia uma
-// medição já criada (a RPC definir_medicao_mes_inicial também recusa).
-function ModalMesInicial({ months, mesInicial, mesesComMedicao, salvando, onClose, onConfirmar }) {
+// medição já criada (a RPC definir_medicao_mes_inicial também recusa). A regra está em
+// avaliarInicioMedicao; aqui só vira texto. Exportado para o teste montar o modal sozinho.
+export function ModalMesInicial({ months, mesInicial, mesesComMedicao, salvando, onClose, onConfirmar }) {
   const [escolha, setEscolha] = React.useState(mesInicial || '');
-  const criadas = mesesComMedicao.map(m => m.mes_referencia);
-  const bloqueio = escolha
-    ? (criadas.some(k => k < escolha) ? `Já existe medição criada antes de ${mesLabel(escolha)}.` : '')
-    : (criadas.length ? 'A obra já tem medição criada: não dá para voltar ao primeiro mês do cronograma.' : '');
-  const semMudanca = (escolha || null) === (mesInicial || null);
+  const { semMudanca, impedem, voltandoAoCronograma, foraDoCronograma } = avaliarInicioMedicao({ escolha, mesInicial, mesesComMedicao, months });
+  const lista = impedem.map(textoMesComStatus).join(', ');
+  const bloqueio = !impedem.length ? ''
+    : voltandoAoCronograma
+      ? `A obra já tem medição criada: ${lista}. Não dá para voltar ao primeiro mês do cronograma.`
+      : `Já existe medição criada antes de ${mesLabel(escolha)}: ${lista}.`;
   return (
     <Modal
       title="Início da medição"
@@ -166,6 +172,16 @@ function ModalMesInicial({ months, mesInicial, mesesComMedicao, salvando, onClos
         e o primeiro mês abre direto. O cronograma não é alterado.
       </p>
       {bloqueio && <p style={{ fontSize: 12.5, color: 'var(--danger)', marginTop: 8 }}>{bloqueio}</p>}
+      {/* Medição de um mês que o cronograma atual não tem: o seletor da tela não lista esse mês,
+          então a pessoa não a enxerga e acha que "não existe medição". Aparece mesmo sem bloqueio
+          para que o aviso vermelho acima nunca pareça vir do nada. */}
+      {foraDoCronograma.length > 0 && (
+        <p style={{ fontSize: 12.5, color: 'var(--text-soft)', marginTop: 8 }}>
+          Medição fora do período do cronograma{months.length ? `, que começa em ${mesLabel(months[0].key)}` : ''}:{' '}
+          {foraDoCronograma.map(textoMesComStatus).join(', ')}. Esse mês não aparece na lista de meses,
+          mas conta para esta regra. Para liberar a mudança, peça ao TI para conferir e excluir essa medição.
+        </p>
+      )}
     </Modal>
   );
 }
