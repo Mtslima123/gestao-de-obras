@@ -12,6 +12,7 @@ import {
   PALETA_ANOTACAO, lerAnotacao, escreverAnotacao, textoPuroDaAnotacao, anotacaoTemFormato,
   quebrarRunsEmLinhas, siRicoDoExcel, aplicarTextoRicoNoXlsx,
   linhasPrevistoDefasado, ehDuploCliqueNaLinha, lerMemoriaMedicao, gravarMemoriaMedicao, escolherMesDaMedicao,
+  previstoDoRecorte,
 } from '../modules/cronograma/medicaoMensalPure';
 import { dateToOffset } from '../modules/cronograma/cronogramaDateUtils';
 
@@ -658,6 +659,47 @@ describe('ordenarPavimentos', () => {
   it('sem cadastro cai em ordem natural e ignora duplicados', () => {
     expect(ordenarPavimentos(['10', '2', '2', '1'], [])).toEqual(['1', '2', '10']);
     expect(ordenarPavimentos([], ['A'])).toEqual([]);
+  });
+});
+
+describe('previstoDoRecorte (previsto do mês e acumulado seguem o filtro da tela)', () => {
+  // Mês com 5,44% da obra e acumulado de 61,44% (o que vinha até o mês anterior é 56,00%).
+  const base = { previstoMes: 5.44, previstoAcumulado: 61.44, valorTotalBase: 1000 };
+
+  it('sem filtro (recorte com todo o previsto) devolve os valores originais', () => {
+    expect(previstoDoRecorte({ ...base, valorPrevistoRecorte: 1000 })).toEqual({ mes: 5.44, acumulado: 61.44 });
+  });
+
+  it('recorte com 20% do previsto: o mês cai a 20% e o acumulado troca só a parte do mês', () => {
+    const r = previstoDoRecorte({ ...base, valorPrevistoRecorte: 200 });
+    expect(r.mes).toBeCloseTo(1.088, 6);
+    // 56,00 (até o mês anterior, da obra inteira) + 1,088 (mês do recorte)
+    expect(r.acumulado).toBeCloseTo(57.088, 6);
+  });
+
+  it('a diferença entre acumulado e mês continua sendo o que vinha até o mês anterior', () => {
+    for (const valorPrevistoRecorte of [0, 120, 500, 999]) {
+      const r = previstoDoRecorte({ ...base, valorPrevistoRecorte });
+      expect(r.acumulado - r.mes).toBeCloseTo(56, 9);
+    }
+  });
+
+  it('recorte só com itens fora do mês (sem previsto): mês 0 e acumulado igual ao do mês anterior', () => {
+    const r = previstoDoRecorte({ ...base, valorPrevistoRecorte: 0 });
+    expect(r.mes).toBe(0);
+    expect(r.acumulado).toBeCloseTo(56, 9);
+  });
+
+  it('sem previsto nenhum no mês (valorTotalBase 0) não divide por zero e devolve o que veio', () => {
+    expect(previstoDoRecorte({ previstoMes: 0, previstoAcumulado: 40, valorPrevistoRecorte: 0, valorTotalBase: 0 }))
+      .toEqual({ mes: 0, acumulado: 40 });
+  });
+
+  it('casa com o executado do mês: executado de todo o recorte não passa do previsto do recorte', () => {
+    // Recorte de 200 do total de 1000; executar 100% dele dá 200/1000 do mês.
+    const r = previstoDoRecorte({ ...base, valorPrevistoRecorte: 200 });
+    const executadoMesPct = (200 / 1000) * base.previstoMes; // mesma escala (% da obra)
+    expect(executadoMesPct).toBeCloseTo(r.mes, 9);
   });
 });
 

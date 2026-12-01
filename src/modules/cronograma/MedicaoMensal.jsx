@@ -28,6 +28,7 @@ import {
   aplicarAlteracoes, previstoDefasado, LIMITE_ANOTACAO, normalizarAnotacao, linhasDaAnotacao,
   lerAnotacao, textoPuroDaAnotacao, anotacaoTemFormato, quebrarRunsEmLinhas, siRicoDoExcel, aplicarTextoRicoNoXlsx,
   linhasPrevistoDefasado, ehDuploCliqueNaLinha, lerMemoriaMedicao, gravarMemoriaMedicao, escolherMesDaMedicao,
+  previstoDoRecorte,
 } from './medicaoMensalPure';
 import { usePosicaoDaTela } from './usePosicaoDaTela';
 import { EditorAnotacao } from './EditorAnotacao';
@@ -1521,6 +1522,17 @@ export default function MedicaoMensal({
   const previstoMesPct = registro?.perc_previsto != null ? registro.perc_previsto : previstoMesPctAoVivo;
   const previstoAcumuladoExibido = registro?.perc_previsto_acumulado != null ? registro.perc_previsto_acumulado : resumo.previstoAcumulado;
 
+  // O que os cards mostram: o previsto do mês e o acumulado seguem o recorte da tela (pavimento, busca,
+  // filtros de coluna), como o executado do mês já seguia — senão o executado de um pavimento era comparado
+  // com o previsto da obra inteira. Só EXIBIÇÃO: o que é gravado e comparado (previstoMesPct,
+  // previstoMesPctAoVivo, previstoDesatualizado) continua da obra inteira.
+  const previstoRecorte = React.useMemo(() => previstoDoRecorte({
+    previstoMes: previstoMesPct,
+    previstoAcumulado: previstoAcumuladoExibido,
+    valorPrevistoRecorte: totais.valorPrevisto,
+    valorTotalBase,
+  }), [previstoMesPct, previstoAcumuladoExibido, totais.valorPrevisto, valorTotalBase]);
+
   // O previsto congelado ficou diferente do que o cronograma indica hoje (valores ou datas mudaram
   // depois da abertura). Continua congelado até alguém pedir: só oferece o "Atualizar previsto".
   // Só medição aberta; sem valor da obra ou com a lista ainda carregando não há o que comparar
@@ -1535,8 +1547,8 @@ export default function MedicaoMensal({
   // "Executado do mês" (KPI) usa resumo.executadoMesPct — o que foi medido nesta tela em R$
   // como fração da OBRA INTEIRA, não do valor deste mês (totais.med, que só mostra "quanto do
   // que cabia neste mês já foi medido" e pode chegar a 100% mesmo o mês valendo pouco da obra).
-  // Comparado contra previstoMesPct (mesma escala agora), não mais contra a constante 100.
-  const gapExecutado = previstoMesPct - resumo.executadoMesPct;
+  // Comparado contra o previsto do mês do mesmo recorte (mesma escala), não mais contra a constante 100.
+  const gapExecutado = previstoRecorte.mes - resumo.executadoMesPct;
   const validacao = React.useMemo(() => validarFechamento(itensTrabalho), [itensTrabalho]);
 
   // Tarefas cujo % medido diverge do avanço ATUAL do cronograma — só essas entram no
@@ -2509,13 +2521,13 @@ export default function MedicaoMensal({
       </div>
 
       <div className="kpi-grid">
-        <KpiCard label="Previsto do mês" value={previstoMesPct} />
+        <KpiCard label="Previsto do mês" value={previstoRecorte.mes} />
         <KpiCard
           label="Executado do mês" value={resumo.executadoMesPct}
           foot={`${gapExecutado >= 0 ? '▼' : '▲'} ${formatNum(Math.abs(gapExecutado), 2)} pp vs previsto`}
           footColor={gapExecutado >= 0 ? 'var(--danger)' : 'var(--success)'}
         />
-        <KpiCard label="Previsto acumulado" value={previstoAcumuladoExibido} barColor="var(--brand)" />
+        <KpiCard label="Previsto acumulado" value={previstoRecorte.acumulado} barColor="var(--brand)" />
         <KpiCard label="Executado acumulado" value={resumo.executadoAcumulado} barColor="var(--success)" />
       </div>
 
@@ -3119,19 +3131,8 @@ export default function MedicaoMensal({
             </span>
           )}
 
-          {previstoDesatualizado && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <span className="badge warning">
-                <Icon name="alert-triangle" size={12} />
-                {textoPrevistoDesatualizado(previstoDesatualizado)}
-              </span>
-              {!readOnly && (
-                <button type="button" className="btn btn-ghost" style={{ padding: '4px 10px', fontSize: 12.5 }} disabled={salvando} onClick={() => setMostrarConfirmPrevisto(true)}>
-                  <Icon name="refresh-cw" size={13} />Atualizar
-                </button>
-              )}
-            </div>
-          )}
+          {/* Sem o aviso de previsto desatualizado nem o "Atualizar previsto" no celular: o previsto é
+              atualizado no computador (ver o mesmo aviso na versão desktop). */}
 
           {defasagem.length > 0 && (
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -3284,14 +3285,15 @@ export default function MedicaoMensal({
           )}
         </div>
 
-        {/* Faixa azul no rodapé com os mesmos 4 números do site (previstoMesPct, resumo.*,
-            previstoAcumuladoExibido), nas mesmas variáveis — mobile e site não divergem. */}
+        {/* Faixa azul no rodapé com os mesmos 4 números do site (previstoRecorte, resumo.*), nas
+            mesmas variáveis — mobile e site não divergem. Com pavimento/busca escolhidos, previsto e
+            executado são do mesmo recorte. */}
         {linhas.length > 0 && (
           <div className="mm-mobile-total">
             <div className="mm-mobile-total-grid">
               <div className="mm-mobile-total-item">
                 <span className="rot">Previsto do mês</span>
-                <span className="val">{fmtPct100(previstoMesPct)}</span>
+                <span className="val">{fmtPct100(previstoRecorte.mes)}</span>
               </div>
               <div className="mm-mobile-total-item">
                 <span className="rot">Executado do mês</span>
@@ -3299,7 +3301,7 @@ export default function MedicaoMensal({
               </div>
               <div className="mm-mobile-total-item">
                 <span className="rot">Previsto acumulado</span>
-                <span className="val">{fmtPct100(previstoAcumuladoExibido)}</span>
+                <span className="val">{fmtPct100(previstoRecorte.acumulado)}</span>
               </div>
               <div className="mm-mobile-total-item">
                 <span className="rot">Executado acumulado</span>
