@@ -20,7 +20,7 @@ import {
   migrateEtapas, fmtBRL, computeAllWBS, effStatus, statusAposAvanco, autoScheduleFromDeps,
   getMonthRange, computeMonthlyDist, computeRealizedDist, getGroupMonthlyDist, computeAllGroupMonthlyDist,
   computeGroupValues, computeSuccessors, computeAvancoFisico, computeIdMap, voltarAoInicioDoProjeto,
-  ciclosNovos, mensagemDeCiclosNovos,
+  ciclosNovos, mensagemDeCiclosNovos, filtrarComAncestrais,
 } from './scheduleEngine';
 import MedicaoMensal from './MedicaoMensal';
 import {
@@ -31,7 +31,8 @@ import {
   CriarLinhaModal, GerenciarLinhasModal, FeriadosModal,
   CriarReprogramacaoModal, GerenciarReprogramacoesModal, InformacoesProjetoModal, DataInicioProjetoModal,
 } from './cronogramaModais';
-import { GM_TOTAL, VIRT_MIN, XLSX_HEADER_STYLE, XLSX_GROUP_ROW_STYLE, XLSX_TOTAL_ROW_STYLE, XLSX_TITLE_STYLE, XLSX_SUBTITLE_STYLE, aplicarEstiloLinha } from './cronogramaShared';
+import { GM_TOTAL, VIRT_MIN, XLSX_HEADER_STYLE, XLSX_GROUP_ROW_STYLE, XLSX_TOTAL_ROW_STYLE, XLSX_TITLE_STYLE, XLSX_SUBTITLE_STYLE, aplicarEstiloLinha, ColumnHeaderFilterMenu } from './cronogramaShared';
+import { passaFiltrosDeColuna, USO_TIPO_COL, valorFiltroUso } from './filtroColunasPure';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { classificarConflitos, confirmarConflitos, desfazerConfirmacao, podarConfirmacoes } from './conflitosOkPure';
 import { gravarPosicao } from './usePosicaoDaTela';
@@ -90,10 +91,15 @@ import { usuariosService } from '../admin/usuarios.service';
 // ─── UsoTarefaView ───────────────────────────────────────────────────────────
 const USO_COL_KEYS    = ['id', 'wbs', 'nome', 'inicio', 'fim', 'dur', 'avanco'];
 const USO_COL_LABELS  = ['ID', 'EAP', 'Nome da Tarefa', 'Início', 'Término', 'Dur.', '%'];
-const USO_COL_DEFAULT = { id: 44, wbs: 52, nome: 208, inicio: 88, fim: 88, dur: 56, avanco: 52 };
+// Larguras com folga para o rótulo mais a setinha de filtro (18px) do cabeçalho.
+const USO_COL_DEFAULT = { id: 56, wbs: 64, nome: 208, inicio: 100, fim: 100, dur: 66, avanco: 66 };
 const USO_COL_ALIGN   = { id: 'right', wbs: 'left', nome: 'left', inicio: 'left', fim: 'left', dur: 'right', avanco: 'right' };
 
-const UsoTarefaView = ({ etapas, months, monthlyDist, obraId, obraNome = 'Projeto', valorVinculadoMap = {}, custoOrcadoMap = {}, wbsMap = {}, rowNumberMap = {} }) => {
+// Nome da coluna no menu do filtro (o rótulo do cabeçalho é curto: "Dur.", "%").
+const USO_COL_NOME_FILTRO = { id: 'ID', wbs: 'EAP', nome: 'Nome da Tarefa', inicio: 'Início', fim: 'Término', dur: 'Duração', avanco: '% Concluída' };
+
+// memoriaRef: guarda os filtros de coluna entre trocas de aba (ver `usoMemoriaRef` em CronogramaFull).
+const UsoTarefaView = ({ etapas, months, monthlyDist, obraId, obraNome = 'Projeto', valorVinculadoMap = {}, custoOrcadoMap = {}, wbsMap = {}, rowNumberMap = {}, memoriaRef = null }) => {
   const toast = useToast();
   const [selectedId, setSelectedId] = React.useState(null);
   const leftRef  = React.useRef(null);
@@ -178,7 +184,7 @@ const UsoTarefaView = ({ etapas, months, monthlyDist, obraId, obraNome = 'Projet
   const startUsoResize = (ev, col) => {
     ev.preventDefault(); ev.stopPropagation();
     const startX = ev.clientX, startW = getUsoW(col);
-    const onMove = (e2) => setUsoColW(prev => ({ ...prev, [col]: Math.max(40, startW + e2.clientX - startX) }));
+    const onMove = (e2) => setUsoColW(prev => ({ ...prev, [col]: Math.max(52, startW + e2.clientX - startX) })); // 52: rótulo + setinha de filtro
     const onUp   = () => { document.removeEventListener('mousemove', onMove); document.removeEventListener('mouseup', onUp); };
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
@@ -229,9 +235,30 @@ const UsoTarefaView = ({ etapas, months, monthlyDist, obraId, obraNome = 'Projet
   const [collapsedUso, setCollapsedUso] = React.useState(() => new Set());
   const paiPorId = React.useMemo(() => new Map(etapas.map(e => [e.id, e.parentId ?? null])), [etapas]);
 
-  // 'visible' e o UNICO ponto de entrada das linhas dos dois paineis (hierarquia e
-  // meses), entao filtrar aqui mantem os dois lados alinhados automaticamente.
-  const visible = React.useMemo(() => {
+  // Filtros de coluna (a setinha do cabeçalho, o mesmo menu da Lista e da Medição). Ficam na memória do
+  // CronogramaFull (`memoriaRef`), por obra: esta aba desmonta ao trocar de aba e o filtro não pode sumir ao ir
+  // para a Lista e voltar. Só em memória, de propósito: recarregar a página (F5, "Atualizar") zera.
+  const [filtrosColuna, setFiltrosColuna] = React.useState(
+    () => (memoriaRef?.current?.obraId === obraId ? memoriaRef.current.filtrosColuna : null) ?? {}
+  );
+  // Trocar de obra com a tela aberta descarta os filtros da anterior. O efeito também roda na montagem, por
+  // isso só reage a uma troca de verdade (senão apagaria o que acabou de voltar da memória).
+  const obraAnteriorRef = React.useRef(obraId);
+  React.useEffect(() => {
+    if (obraAnteriorRef.current === obraId) return;
+    obraAnteriorRef.current = obraId;
+    setFiltrosColuna({});
+  }, [obraId]);
+  React.useEffect(() => {
+    if (memoriaRef?.current && obraId) { memoriaRef.current.obraId = obraId; memoriaRef.current.filtrosColuna = filtrosColuna; }
+  }, [memoriaRef, obraId, filtrosColuna]);
+  const filtrosAtivos = Object.keys(filtrosColuna).length;
+  // Valor da tarefa numa coluna fixa: o mesmo texto que a célula mostra (ver valorFiltroUso).
+  const valorFiltro = (e, colId) => valorFiltroUso(e, colId, { rowNumberMap, wbsMap });
+  const tipoFiltro = (colId) => USO_TIPO_COL[colId] || 'text';
+
+  // Linhas depois do recolher local, ainda sem filtro de coluna.
+  const semFiltro = React.useMemo(() => {
     if (!collapsedUso.size) return etapas;
     const escondido = (id) => {
       let p = paiPorId.get(id);
@@ -241,6 +268,20 @@ const UsoTarefaView = ({ etapas, months, monthlyDist, obraId, obraNome = 'Projet
     };
     return etapas.filter(e => !escondido(e.id));
   }, [etapas, collapsedUso, paiPorId]);
+
+  // 'visible' e o UNICO ponto de entrada das linhas dos dois paineis (hierarquia e
+  // meses), entao filtrar aqui mantem os dois lados alinhados automaticamente.
+  // Com filtro de coluna ativo o grupo-pai de quem passa fica junto (contexto da EAP, como na Lista): o início de
+  // um grupo é o da primeira filha, e sem isso filtrar por data deixaria as filhas soltas.
+  const visible = React.useMemo(() => {
+    if (!filtrosAtivos) return semFiltro;
+    return filtrarComAncestrais(semFiltro, etapas, e => passaFiltrosDeColuna(filtrosColuna, c => valorFiltro(e, c), tipoFiltro));
+  }, [semFiltro, etapas, filtrosColuna, filtrosAtivos, rowNumberMap, wbsMap]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Valores do menu de uma coluna: as tarefas que passam nos filtros das OUTRAS colunas (como no Excel), sem a
+  // própria coluna na conta.
+  const entradasDaColuna = (colId) => semFiltro
+    .filter(e => passaFiltrosDeColuna(filtrosColuna, c => valorFiltro(e, c), tipoFiltro, colId))
+    .map(e => valorFiltro(e, colId));
 
   // Virtualização (windowing) das linhas — ativa só acima de VIRT_MIN, igual à Lista e ao Gantt.
   // Antes, abrir a aba montava ~44 mil <td> de uma vez (1222 linhas x ~36 colunas) e travava.
@@ -607,6 +648,12 @@ const UsoTarefaView = ({ etapas, months, monthlyDist, obraId, obraNome = 'Projet
         <div className="card-header">
           <div className="card-title" style={{ fontWeight: 400 }}>Custo (R$) previsto por mês</div>
           <div className="card-actions">
+            {filtrosAtivos > 0 && (
+              <button className="btn btn-ghost" style={{ fontSize: 12, padding: '4px 10px', height: 28, gap: 5 }}
+                onClick={() => setFiltrosColuna({})} title="Remover os filtros de coluna">
+                <Icon name="filter" size={13} />Limpar filtros<span className="nav-badge" style={{ marginLeft: 2 }}>{filtrosAtivos}</span>
+              </button>
+            )}
             <div ref={colsUsoRef} style={{ position: 'relative' }}>
               <button className="btn btn-ghost" style={{ fontSize: 12, padding: '4px 10px', height: 28, gap: 5 }}
                 onClick={() => setColsUsoOpen(v => !v)} title="Mostrar/ocultar colunas">
@@ -703,8 +750,24 @@ const UsoTarefaView = ({ etapas, months, monthlyDist, obraId, obraNome = 'Projet
                       onDragStart={ev => { setDragUsoCol(k); ev.dataTransfer.effectAllowed = 'move'; }}
                       onDragEnd={() => { setDragUsoCol(null); setDragOverUsoCol(null); }}
                       title="Arraste para reordenar a coluna"
-                      style={{ overflow: 'hidden', textOverflow: 'ellipsis', display: 'block', cursor: 'grab' }}>
+                      style={{ overflow: 'hidden', textOverflow: 'ellipsis', display: 'block', cursor: 'grab', paddingRight: 18 }}>
                       {usoLabel(k)}
+                    </span>
+                    {/* Setinha de filtro da Lista (lista de valores ou condição). Sem "Classificar": a árvore
+                        segue a ordem do cronograma, como na Medição. */}
+                    <span style={{ position: 'absolute', right: 6, top: 0, bottom: 0, display: 'flex', alignItems: 'center' }}>
+                      <ColumnHeaderFilterMenu
+                        label={USO_COL_NOME_FILTRO[k]}
+                        type={tipoFiltro(k)}
+                        activeFilter={filtrosColuna[k] || null}
+                        onApplyFilter={(excluded, included) => setFiltrosColuna(prev => {
+                          if (!excluded.length) { const n = { ...prev }; delete n[k]; return n; }
+                          return { ...prev, [k]: { excluded, included } };
+                        })}
+                        onApplyCondicoes={(condicoes, juncao) => setFiltrosColuna(prev => ({ ...prev, [k]: { condicoes, juncao } }))}
+                        onClearFilter={() => setFiltrosColuna(prev => { const n = { ...prev }; delete n[k]; return n; })}
+                        getDomainEntries={() => entradasDaColuna(k)}
+                      />
                     </span>
                     <div style={{ position: 'absolute', right: 0, top: 0, bottom: 0, width: 5, cursor: 'col-resize', zIndex: 3 }}
                       onMouseDown={ev => startUsoResize(ev, k)} />
@@ -2738,6 +2801,8 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
   // estado para digitar na busca não re-renderizar este componente inteiro; e não vai para localStorage de
   // propósito: recarregar a página (F5, "Atualizar" da PWA) zera.
   const medicaoMemoriaRef = React.useRef({});
+  // Mesma ideia para os filtros de coluna do Uso da Tarefa (ver UsoTarefaView, `memoriaRef`).
+  const usoMemoriaRef = React.useRef({});
   // Posição de cada aba (rolagem, seleção) para voltar a ela como foi deixada (ver usePosicaoDaTela.js). Ref
   // pelo mesmo motivo da memória da Medição: as abas desmontam ao trocar e este componente não; sem
   // localStorage de propósito, recarregar a página (F5, "Atualizar") volta tudo ao início.
@@ -4226,7 +4291,7 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
               )}
 
               {view === 'uso' && (
-                <UsoTarefaView etapas={etapas} months={months} monthlyDist={monthlyDist} obraId={obraSel} obraNome={obra?.nome || 'Projeto'} valorVinculadoMap={valorVinculadoMapFull} custoOrcadoMap={custoOrcadoMap} wbsMap={wbsMap} rowNumberMap={rowNumberMap} />
+                <UsoTarefaView etapas={etapas} months={months} monthlyDist={monthlyDist} obraId={obraSel} obraNome={obra?.nome || 'Projeto'} valorVinculadoMap={valorVinculadoMapFull} custoOrcadoMap={custoOrcadoMap} wbsMap={wbsMap} rowNumberMap={rowNumberMap} memoriaRef={usoMemoriaRef} />
               )}
 
               {view === 'medicao' && (
