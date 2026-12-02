@@ -21,6 +21,7 @@ import {
   migrateEtapas, fmtBRL, computeAllWBS, effStatus, statusAposAvanco, autoScheduleFromDeps,
   getMonthRange, computeMonthlyDist, computeRealizedDist, getGroupMonthlyDist, computeAllGroupMonthlyDist,
   computeGroupValues, computeSuccessors, computeAvancoFisico, computeIdMap, voltarAoInicioDoProjeto,
+  ciclosNovos, mensagemDeCiclosNovos, filtrarComAncestrais,
 } from './scheduleEngine';
 import MedicaoMensal from './MedicaoMensal';
 import {
@@ -31,15 +32,28 @@ import {
   CriarLinhaModal, GerenciarLinhasModal, FeriadosModal,
   CriarReprogramacaoModal, GerenciarReprogramacoesModal, InformacoesProjetoModal, DataInicioProjetoModal,
 } from './cronogramaModais';
-import { GM_TOTAL, XLSX_HEADER_STYLE, XLSX_GROUP_ROW_STYLE, XLSX_TOTAL_ROW_STYLE, XLSX_TITLE_STYLE, XLSX_SUBTITLE_STYLE, aplicarEstiloLinha } from './cronogramaShared';
+import { GM_TOTAL, VIRT_MIN, XLSX_HEADER_STYLE, XLSX_GROUP_ROW_STYLE, XLSX_TOTAL_ROW_STYLE, XLSX_TITLE_STYLE, XLSX_SUBTITLE_STYLE, aplicarEstiloLinha, ColumnHeaderFilterMenu } from './cronogramaShared';
+import { passaFiltrosDeColuna, USO_TIPO_COL, valorFiltroUso } from './filtroColunasPure';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import { classificarConflitos, confirmarConflitos, desfazerConfirmacao, podarConfirmacoes } from './conflitosOkPure';
+import { gravarPosicao } from './usePosicaoDaTela';
 import { tarefasAlteradas, selecaoTocaMudanca } from './alvoFormatacaoPure';
+import { realcarAlteracoes } from './realceAlteracoesPure';
+import { escolherObraInicial } from './obraInicialPure';
 import { campoDeTextoFocado } from './campoDeTextoPure';
-import { _cronCache, _cronSavedAt, _cronSavedSnap, invalidateOcCache, invalidateObrasComCronCache } from './cronogramaCache';
+import { _cronCache, _cronSavedAt, _cronSavedSnap, _posicaoTela, invalidateOcCache, invalidateObrasComCronCache } from './cronogramaCache';
 import { snapshotEtapas, diffEtapas, patchCompensa, decidirSincronia } from './etapasPatch';
 import { vinculosParaAjustar } from './exclusaoTarefasPure';
+import { vinculosMudaram } from './vinculosPure';
 import { GanttInterativo } from './GanttInterativo';
 import { ListaInterativa } from './ListaInterativa';
+// Casca mobile do Sistema Completo (só entra em ação com layoutMobileCompleto; ver CronogramaFull).
+import { LegadoMobile } from '../mobile/full/MobileFullChrome';
+import { CronogramaCabecalhoMobile } from '../mobile/full/cronograma/CronogramaCabecalhoMobile';
+const ListaMobile = React.lazy(() => import('../mobile/full/cronograma/ListaMobile').then(m => ({ default: m.ListaMobile })));
+const LinhaDoTempoMobile = React.lazy(() => import('../mobile/full/cronograma/LinhaDoTempoMobile').then(m => ({ default: m.LinhaDoTempoMobile })));
+const UsoTarefaMobile = React.lazy(() => import('../mobile/full/cronograma/UsoTarefaMobile').then(m => ({ default: m.UsoTarefaMobile })));
+const CurvaFisicaMobile = React.lazy(() => import('../mobile/full/cronograma/CurvaFisicaMobile').then(m => ({ default: m.CurvaFisicaMobile })));
 import { AnexosTab, HistoricoTab } from './TaskDetailTabs';
 import { taskDetailStore } from './taskDetailStore';
 import { usuariosService } from '../admin/usuarios.service';
@@ -78,10 +92,15 @@ import { usuariosService } from '../admin/usuarios.service';
 // ─── UsoTarefaView ───────────────────────────────────────────────────────────
 const USO_COL_KEYS    = ['id', 'wbs', 'nome', 'inicio', 'fim', 'dur', 'avanco'];
 const USO_COL_LABELS  = ['ID', 'EAP', 'Nome da Tarefa', 'Início', 'Término', 'Dur.', '%'];
-const USO_COL_DEFAULT = { id: 44, wbs: 52, nome: 208, inicio: 88, fim: 88, dur: 56, avanco: 52 };
+// Larguras com folga para o rótulo mais a setinha de filtro (18px) do cabeçalho.
+const USO_COL_DEFAULT = { id: 56, wbs: 64, nome: 208, inicio: 100, fim: 100, dur: 66, avanco: 66 };
 const USO_COL_ALIGN   = { id: 'right', wbs: 'left', nome: 'left', inicio: 'left', fim: 'left', dur: 'right', avanco: 'right' };
 
-const UsoTarefaView = ({ etapas, months, monthlyDist, obraId, obraNome = 'Projeto', valorVinculadoMap = {}, custoOrcadoMap = {}, wbsMap = {}, rowNumberMap = {} }) => {
+// Nome da coluna no menu do filtro (o rótulo do cabeçalho é curto: "Dur.", "%").
+const USO_COL_NOME_FILTRO = { id: 'ID', wbs: 'EAP', nome: 'Nome da Tarefa', inicio: 'Início', fim: 'Término', dur: 'Duração', avanco: '% Concluída' };
+
+// memoriaRef: guarda os filtros de coluna entre trocas de aba (ver `usoMemoriaRef` em CronogramaFull).
+const UsoTarefaView = ({ etapas, months, monthlyDist, obraId, obraNome = 'Projeto', valorVinculadoMap = {}, custoOrcadoMap = {}, wbsMap = {}, rowNumberMap = {}, memoriaRef = null }) => {
   const toast = useToast();
   const [selectedId, setSelectedId] = React.useState(null);
   const leftRef  = React.useRef(null);
@@ -166,7 +185,7 @@ const UsoTarefaView = ({ etapas, months, monthlyDist, obraId, obraNome = 'Projet
   const startUsoResize = (ev, col) => {
     ev.preventDefault(); ev.stopPropagation();
     const startX = ev.clientX, startW = getUsoW(col);
-    const onMove = (e2) => setUsoColW(prev => ({ ...prev, [col]: Math.max(40, startW + e2.clientX - startX) }));
+    const onMove = (e2) => setUsoColW(prev => ({ ...prev, [col]: Math.max(52, startW + e2.clientX - startX) })); // 52: rótulo + setinha de filtro
     const onUp   = () => { document.removeEventListener('mousemove', onMove); document.removeEventListener('mouseup', onUp); };
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
@@ -217,9 +236,30 @@ const UsoTarefaView = ({ etapas, months, monthlyDist, obraId, obraNome = 'Projet
   const [collapsedUso, setCollapsedUso] = React.useState(() => new Set());
   const paiPorId = React.useMemo(() => new Map(etapas.map(e => [e.id, e.parentId ?? null])), [etapas]);
 
-  // 'visible' e o UNICO ponto de entrada das linhas dos dois paineis (hierarquia e
-  // meses), entao filtrar aqui mantem os dois lados alinhados automaticamente.
-  const visible = React.useMemo(() => {
+  // Filtros de coluna (a setinha do cabeçalho, o mesmo menu da Lista e da Medição). Ficam na memória do
+  // CronogramaFull (`memoriaRef`), por obra: esta aba desmonta ao trocar de aba e o filtro não pode sumir ao ir
+  // para a Lista e voltar. Só em memória, de propósito: recarregar a página (F5, "Atualizar") zera.
+  const [filtrosColuna, setFiltrosColuna] = React.useState(
+    () => (memoriaRef?.current?.obraId === obraId ? memoriaRef.current.filtrosColuna : null) ?? {}
+  );
+  // Trocar de obra com a tela aberta descarta os filtros da anterior. O efeito também roda na montagem, por
+  // isso só reage a uma troca de verdade (senão apagaria o que acabou de voltar da memória).
+  const obraAnteriorRef = React.useRef(obraId);
+  React.useEffect(() => {
+    if (obraAnteriorRef.current === obraId) return;
+    obraAnteriorRef.current = obraId;
+    setFiltrosColuna({});
+  }, [obraId]);
+  React.useEffect(() => {
+    if (memoriaRef?.current && obraId) { memoriaRef.current.obraId = obraId; memoriaRef.current.filtrosColuna = filtrosColuna; }
+  }, [memoriaRef, obraId, filtrosColuna]);
+  const filtrosAtivos = Object.keys(filtrosColuna).length;
+  // Valor da tarefa numa coluna fixa: o mesmo texto que a célula mostra (ver valorFiltroUso).
+  const valorFiltro = (e, colId) => valorFiltroUso(e, colId, { rowNumberMap, wbsMap });
+  const tipoFiltro = (colId) => USO_TIPO_COL[colId] || 'text';
+
+  // Linhas depois do recolher local, ainda sem filtro de coluna.
+  const semFiltro = React.useMemo(() => {
     if (!collapsedUso.size) return etapas;
     const escondido = (id) => {
       let p = paiPorId.get(id);
@@ -229,6 +269,49 @@ const UsoTarefaView = ({ etapas, months, monthlyDist, obraId, obraNome = 'Projet
     };
     return etapas.filter(e => !escondido(e.id));
   }, [etapas, collapsedUso, paiPorId]);
+
+  // 'visible' e o UNICO ponto de entrada das linhas dos dois paineis (hierarquia e
+  // meses), entao filtrar aqui mantem os dois lados alinhados automaticamente.
+  // Com filtro de coluna ativo o grupo-pai de quem passa fica junto (contexto da EAP, como na Lista): o início de
+  // um grupo é o da primeira filha, e sem isso filtrar por data deixaria as filhas soltas.
+  const visible = React.useMemo(() => {
+    if (!filtrosAtivos) return semFiltro;
+    return filtrarComAncestrais(semFiltro, etapas, e => passaFiltrosDeColuna(filtrosColuna, c => valorFiltro(e, c), tipoFiltro));
+  }, [semFiltro, etapas, filtrosColuna, filtrosAtivos, rowNumberMap, wbsMap]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Valores do menu de uma coluna: as tarefas que passam nos filtros das OUTRAS colunas (como no Excel), sem a
+  // própria coluna na conta.
+  const entradasDaColuna = (colId) => semFiltro
+    .filter(e => passaFiltrosDeColuna(filtrosColuna, c => valorFiltro(e, c), tipoFiltro, colId))
+    .map(e => valorFiltro(e, colId));
+
+  // Virtualização (windowing) das linhas — ativa só acima de VIRT_MIN, igual à Lista e ao Gantt.
+  // Antes, abrir a aba montava ~44 mil <td> de uma vez (1222 linhas x ~36 colunas) e travava.
+  // Os dois painéis usam a MESMA janela (winRows/topPad/botPad), então continuam alinhados.
+  // Fica ANTES do `return` antecipado de "sem meses" para não mudar a ordem dos hooks.
+  const virtualize = visible.length > VIRT_MIN;
+  const rowVirt = useVirtualizer({
+    count: visible.length,
+    getScrollElement: () => rightRef.current,
+    estimateSize: () => usoRowH,
+    overscan: 24, // rolagem rápida (inércia) não expõe os espaçadores em branco
+    getItemKey: (i) => visible[i]?.id ?? i,
+    // Sem isso o 1º render (ao abrir a aba) não conhece a altura do scroll, a janela nasce
+    // vazia e o fallback abaixo renderizaria tudo — o mesmo travamento que a Lista já teve.
+    initialRect: { width: 1, height: typeof window !== 'undefined' ? window.innerHeight : 800 },
+  });
+  const vItems = rowVirt.getVirtualItems();
+  let winRows, topPad, botPad;
+  if (!virtualize) {
+    winRows = visible.map((e, i) => [e, i]); topPad = 0; botPad = 0;
+  } else if (vItems.length) {
+    winRows = vItems.map(vi => [visible[vi.index], vi.index]);
+    topPad  = vItems[0].start;
+    botPad  = rowVirt.getTotalSize() - vItems[vItems.length - 1].end;
+  } else {
+    // Janela vazia por um instante (relayout): mostra o começo em vez de tudo.
+    winRows = visible.slice(0, VIRT_MIN).map((e, i) => [e, i]);
+    topPad = 0; botPad = Math.max(0, (visible.length - VIRT_MIN) * usoRowH);
+  }
 
   const temFilhosUso = React.useMemo(() => {
     const set = new Set();
@@ -589,6 +672,12 @@ const UsoTarefaView = ({ etapas, months, monthlyDist, obraId, obraNome = 'Projet
         <div className="card-header">
           <div className="card-title" style={{ fontWeight: 400 }}>Custo (R$) previsto por mês</div>
           <div className="card-actions">
+            {filtrosAtivos > 0 && (
+              <button className="btn btn-ghost" style={{ fontSize: 12, padding: '4px 10px', height: 28, gap: 5 }}
+                onClick={() => setFiltrosColuna({})} title="Remover os filtros de coluna">
+                <Icon name="filter" size={13} />Limpar filtros<span className="nav-badge" style={{ marginLeft: 2 }}>{filtrosAtivos}</span>
+              </button>
+            )}
             <div ref={colsUsoRef} style={{ position: 'relative' }}>
               <button className="btn btn-ghost" style={{ fontSize: 12, padding: '4px 10px', height: 28, gap: 5 }}
                 onClick={() => setColsUsoOpen(v => !v)} title="Mostrar/ocultar colunas">
@@ -685,8 +774,24 @@ const UsoTarefaView = ({ etapas, months, monthlyDist, obraId, obraNome = 'Projet
                       onDragStart={ev => { setDragUsoCol(k); ev.dataTransfer.effectAllowed = 'move'; }}
                       onDragEnd={() => { setDragUsoCol(null); setDragOverUsoCol(null); }}
                       title="Arraste para reordenar a coluna"
-                      style={{ overflow: 'hidden', textOverflow: 'ellipsis', display: 'block', cursor: 'grab' }}>
+                      style={{ overflow: 'hidden', textOverflow: 'ellipsis', display: 'block', cursor: 'grab', paddingRight: 18 }}>
                       {usoLabel(k)}
+                    </span>
+                    {/* Setinha de filtro da Lista (lista de valores ou condição). Sem "Classificar": a árvore
+                        segue a ordem do cronograma, como na Medição. */}
+                    <span style={{ position: 'absolute', right: 6, top: 0, bottom: 0, display: 'flex', alignItems: 'center' }}>
+                      <ColumnHeaderFilterMenu
+                        label={USO_COL_NOME_FILTRO[k]}
+                        type={tipoFiltro(k)}
+                        activeFilter={filtrosColuna[k] || null}
+                        onApplyFilter={(excluded, included) => setFiltrosColuna(prev => {
+                          if (!excluded.length) { const n = { ...prev }; delete n[k]; return n; }
+                          return { ...prev, [k]: { excluded, included } };
+                        })}
+                        onApplyCondicoes={(condicoes, juncao) => setFiltrosColuna(prev => ({ ...prev, [k]: { condicoes, juncao } }))}
+                        onClearFilter={() => setFiltrosColuna(prev => { const n = { ...prev }; delete n[k]; return n; })}
+                        getDomainEntries={() => entradasDaColuna(k)}
+                      />
                     </span>
                     <div style={{ position: 'absolute', right: 0, top: 0, bottom: 0, width: 5, cursor: 'col-resize', zIndex: 3 }}
                       onMouseDown={ev => startUsoResize(ev, k)} />
@@ -695,7 +800,8 @@ const UsoTarefaView = ({ etapas, months, monthlyDist, obraId, obraNome = 'Projet
               </tr>
             </thead>
             <tbody>
-              {visible.map(e => {
+              {topPad > 0 && <tr aria-hidden="true"><td colSpan={usoColOrderVisible.length} style={{ height: topPad, padding: 0, border: 'none' }} /></tr>}
+              {winRows.map(([e]) => {
                 const nomeText = e.etapa;
                 const idText   = String(rowNumberMap[e.id] ?? e.id);
                 const wbsText  = wbsMap[e.id] || '';
@@ -730,6 +836,7 @@ const UsoTarefaView = ({ etapas, months, monthlyDist, obraId, obraNome = 'Projet
                   </tr>
                 );
               })}
+              {botPad > 0 && <tr aria-hidden="true"><td colSpan={usoColOrderVisible.length} style={{ height: botPad, padding: 0, border: 'none' }} /></tr>}
               <tr style={{ height: usoRowH }}>
                 <td colSpan={usoColOrderVisible.length} style={{ ...totalTopTd, textAlign: 'left', paddingLeft: 10, left: 0 }}>Total geral</td>
               </tr>
@@ -758,12 +865,15 @@ const UsoTarefaView = ({ etapas, months, monthlyDist, obraId, obraNome = 'Projet
               </tr>
             </thead>
             <tbody>
-              {visible.map(e => {
+              {topPad > 0 && <tr aria-hidden="true"><td colSpan={months.length + 1} style={{ height: topPad, padding: 0, border: 'none' }} /></tr>}
+              {winRows.map(([e, idx]) => {
                 const dist  = getDist(e);
                 const total = months.reduce((s, m) => s + (dist[m.key] || 0), 0);
                 const emptyThresh = 1;
                 return (
                   <tr key={e.id}
+                    data-index={idx}
+                    ref={virtualize ? rowVirt.measureElement : undefined}
                     style={{ background: rowBg(e), cursor: 'pointer', height: usoRowH }}
                     onClick={() => setSelectedId(e.id === selectedId ? null : e.id)}>
                     {months.map(m => {
@@ -792,6 +902,7 @@ const UsoTarefaView = ({ etapas, months, monthlyDist, obraId, obraNome = 'Projet
                   </tr>
                 );
               })}
+              {botPad > 0 && <tr aria-hidden="true"><td colSpan={months.length + 1} style={{ height: botPad, padding: 0, border: 'none' }} /></tr>}
               <tr style={{ height: usoRowH }}>
                 {months.map(m => (
                   <td key={m.key} style={{ ...totalTopTd, minWidth: 92 }}>
@@ -2360,25 +2471,23 @@ async function carregarCronogramaDB(obraId) {
 // Movidos para ./cronogramaModais.
 
 // ─── CronogramaFull ──────────────────────────────────────────────────────────
-const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hideChrome = false }) => {
+// layoutMobileCompleto: casca mobile do Sistema Completo (celular). Independente de hideChrome (que é o modo foco
+// da Medição e liga o cache offline): só troca o cabeçalho e a apresentação da Lista; estado, `commit`, undo e
+// gravação são os mesmos. Falso (padrão) = o Cronograma do desktop, sem nenhuma diferença.
+// onAbrirMedicaoMobile(obraId): abre a Medição do modo foco (a aba Medição Mensal da casca mobile).
+// onAbrirDistribuicao({ obraId, etapaId }): leva ao Orçamento × Cronograma com o "Distribuir pesos" do grupo aberto
+// (atalho do menu de contexto da Lista). Sem ela o item não aparece (módulo não liberado, modo foco, casca mobile).
+const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hideChrome = false, layoutMobileCompleto = false, onAbrirMedicaoMobile, onAbrirDistribuicao }) => {
   const D    = AppData;
   const toast = useToast();
 
-  // Escolhe a obra inicial a partir da lista real de obras (prop). Navegação
-  // explícita (initialObraId) tem prioridade; depois a obra salva na sessão,
-  // mas só se ela ainda existir na lista (evita ficar preso numa obra fantasma);
-  // por fim a primeira em andamento e, na falta, a primeira da lista.
+  // Entrar no Cronograma abre SEM obra selecionada: a pessoa escolhe no seletor. Só pré-seleciona a
+  // navegação explícita (initialObraId) e a obra guardada na sessão, que serve ao F5/"Atualizar"
+  // (o App apaga essa chave ao sair do Cronograma, então só o reload a encontra). A regra está em
+  // obraInicialPure.js, com testes; no modo foco da Medição (hideChrome, sem seletor na tela) ela
+  // mantém o fallback de sempre, senão não haveria como escolher uma obra.
   const obraSalva = sessionStorage.getItem('cronograma_obra');
-  // initialObraId (deep link do Mobile Gate/Medição foco) vale sempre que a lista ainda
-  // não chegou (o modo foco monta esta tela antes das obras carregarem, e obraSel é
-  // decidido uma vez só aqui) ou quando a obra está na lista. Rejeitar com lista vazia
-  // perdia a obra num reload no modo foco e caía em "Nenhum cronograma criado".
-  // Mesma regra pra obra salva na sessão.
-  const defaultObraId = (initialObraId && (!obras.length || obras.some(o => o.id === initialObraId)) ? initialObraId : null)
-    || (obraSalva && (!obras.length || obras.some(o => o.id === obraSalva)) ? obraSalva : null)
-    || obras.find(o => o.status === 'em_andamento')?.id
-    || obras[0]?.id
-    || null;
+  const defaultObraId = escolherObraInicial({ initialObraId, obraSalva, obras, semSeletor: hideChrome });
 
   const [obraSel,      setObraSel]      = React.useState(defaultObraId);
   // Sub-aba interna do Cronograma (Gantt/Lista/Uso da Tarefa/Curva Física/Medição
@@ -2386,9 +2495,12 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
   // `initialTab` (deep link, ex. vindo do Mobile Gate) continua tendo prioridade. Chave
   // por obra (não uma chave fixa): senão a aba salva na Medição da obra A vazava pro F5
   // dado na obra B, se as duas forem abertas na mesma aba do navegador.
-  const [view,         setView]         = React.useState(() =>
-    initialTab || (obraSel && sessionStorage.getItem(`cronograma_subtab_${obraSel}`)) || 'gantt'
-  );
+  const [view,         setView]         = React.useState(() => {
+    // Casca mobile: abre na Lista (a primeira aba já adaptada) e nunca na Medição, que ali abre pelo modo foco
+    // (o modo foco deixa 'medicao' guardado na sessão ao sair).
+    const inicial = initialTab || (obraSel && sessionStorage.getItem(`cronograma_subtab_${obraSel}`)) || (layoutMobileCompleto ? 'lista' : 'gantt');
+    return layoutMobileCompleto && inicial === 'medicao' ? 'lista' : inicial;
+  });
   React.useEffect(() => {
     if (!obraSel) return;
     try { sessionStorage.setItem(`cronograma_subtab_${obraSel}`, view); } catch { /* ignore */ }
@@ -2412,6 +2524,18 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
     if (abasCronogramaLiberadas.length && !abasCronogramaLiberadas.some(a => a.id === view)) setView(abasCronogramaLiberadas[0].id);
   }, [abasCronogramaLiberadas, view]);
   React.useEffect(() => { if (obraSel) sessionStorage.setItem('cronograma_obra', obraSel); }, [obraSel]);
+  // Escolha de obra pelo seletor. Saindo de "nenhuma obra" (como o Cronograma abre), volta a aba que essa obra
+  // tinha (Gantt/Lista/...): `view` só é lido do sessionStorage ao montar e, sem obra, nasce no Gantt; sem isto
+  // toda entrada cairia no Gantt e o efeito da sub-aba, mais acima, apagaria a aba guardada da obra. Trocar de
+  // uma obra para outra mantém a aba atual, como sempre.
+  const escolherObra = (id) => {
+    if (!obraSel && id) {
+      let salva = null;
+      try { salva = sessionStorage.getItem(`cronograma_subtab_${id}`); } catch { /* ignore */ }
+      if (salva && !(layoutMobileCompleto && salva === 'medicao') && abasCronogramaLiberadas.some(a => a.id === salva)) setView(salva);
+    }
+    setObraSel(id);
+  };
   const [etapas,       setEtapas]       = React.useState([]);
   const [customCols,   setCustomCols]   = React.useState(() => D.cronogramaCustomCols || []);
   const [baselines,    setBaselines]    = React.useState(() => carregarBaselines(defaultObraId || ''));
@@ -2518,6 +2642,29 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
   const excluirPavimentoObra = (nome) => {
     setPavimentosObra(prev => prev.filter(n => n !== nome));
     pavimentosService.excluir(obraSel, nome);
+  };
+  // Ordem dos pavimentos da Medição (botão "Ordenar"): grava a lista inteira de uma vez e só
+  // então atualiza a tela, para o filtro nunca mostrar uma ordem que o banco não guardou.
+  // Relê a lista do banco em vez de usar `nomes`: pavimentos do cadastro que já nenhuma
+  // tarefa usa não estão em `nomes` e continuam existindo (e nos chips da inserção).
+  // Devolve true quando gravou (o modal só fecha nesse caso).
+  const salvarOrdemPavimentos = async (nomes) => {
+    const r = await pavimentosService.reordenar(obraSel, nomes);
+    if (!r.ok) {
+      toast(
+        r.pendenteTI
+          ? 'Reposicionar pavimentos ainda não foi liberado no banco: aguardando o TI aplicar a atualização.'
+          : 'Erro ao salvar a ordem dos pavimentos. ' + friendlyError(r.error),
+        { tone: r.pendenteTI ? 'warning' : 'danger' }
+      );
+      return false;
+    }
+    const { data, error } = await pavimentosService.listar(obraSel);
+    const atual = error ? nomes : data;
+    setPavimentosObra(atual);
+    if (hideChrome) offlineCache.gravar('pavimentos', obraSel, atual);
+    toast('Ordem dos pavimentos salva', { tone: 'success', icon: 'check' });
+    return true;
   };
   // Preferências de visualização estilo MS Project (Mostrar/Ocultar), por obra.
   // summaryTasks (mostrar tarefa-resumo em negrito/azul) NÃO é persistido: ficava salvo
@@ -2653,6 +2800,11 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
   const saveTimerRef   = React.useRef(null);
   // Foco de seleção após undo/redo ou "Editar tarefa" — leva a Lista a selecionar/rolar até a tarefa
   const [histFocus, setHistFocus] = React.useState(null); // { id, nonce }
+  // Realce de alterações (estilo MS Project): células Início/Duração/Término que a ÚLTIMA edição mudou,
+  // como Map<idDaTarefa, Set<coluna>> (ver realceAlteracoesPure.js) ou null. Mora aqui, e não na Lista,
+  // porque a Lista desmonta ao trocar de aba e o realce é da última alteração, não da tela. Cada commit
+  // (e cada desfazer/refazer) o recalcula; obra nova ou recarga do banco o zera.
+  const [realce, setRealce] = React.useState(null);
   const focusNonceRef = React.useRef(0);
   // `selecao` (opcional): seleção da Lista a restaurar junto (ver focarAposHistorico).
   const focarTarefa = (id, selecao) => { if (id) setHistFocus({ id, selecao: selecao || null, nonce: ++focusNonceRef.current }); };
@@ -2667,6 +2819,55 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
     for (const e of b) { if (!a.find(x => x.id === e.id)) return e.id; }
     return null;
   };
+
+  // Memória da tela da Medição Mensal entre trocas de aba (ver MedicaoMensal, `memoriaRef`: mês, busca,
+  // pavimento, filtros de coluna, estrutura). Mora aqui porque a Medição desmonta ao trocar de aba; é ref e não
+  // estado para digitar na busca não re-renderizar este componente inteiro; e não vai para localStorage de
+  // propósito: recarregar a página (F5, "Atualizar" da PWA) zera.
+  const medicaoMemoriaRef = React.useRef({});
+  // Mesma ideia para os filtros de coluna do Uso da Tarefa (ver UsoTarefaView, `memoriaRef`).
+  const usoMemoriaRef = React.useRef({});
+  // Posição de cada aba (rolagem, seleção) para voltar a ela como foi deixada (ver usePosicaoDaTela.js). Ref
+  // pelo mesmo motivo da memória da Medição: as abas desmontam ao trocar e este componente não. O objeto vem do
+  // cronogramaCache (e não de um `{}` novo) para sobreviver também à troca de MÓDULO, que desmonta este
+  // componente inteiro. Sem localStorage de propósito: recarregar a página (F5, "Atualizar") volta tudo ao início.
+  const posicaoTelaRef = React.useRef(_posicaoTela);
+  // Ao sair do módulo a rolagem da PÁGINA também precisa ser guardada (a da grade e a seleção já são, no desmonte
+  // da própria aba). Aqui o componente que desmonta é este, e o React roda o cleanup de layout de um componente
+  // ANTES de tirar do DOM o que ele desenhou, então o scrollY ainda é o que a pessoa deixou. Não serve para a
+  // troca de aba (ver trocarAba abaixo): lá este componente fica e só a aba sai. Ref porque o cleanup nasce na
+  // montagem e não vê a aba nem a obra de agora.
+  const contextoSaidaRef = React.useRef({});
+  contextoSaidaRef.current = { view, obraSel };
+  React.useLayoutEffect(() => () => {
+    const { view: aba, obraSel: obra } = contextoSaidaRef.current;
+    gravarPosicao(posicaoTelaRef.current, aba, obra, { pageY: window.scrollY });
+  }, []);
+  // Toda troca de aba passa por aqui: a rolagem da PÁGINA tem de ser lida ANTES de trocar. Depois, o mesmo
+  // commit que desmonta a aba também tira os cartões de indicador (a Medição não os tem) e o navegador
+  // encurta a página, então o scrollY que sobra já não é o que a pessoa deixou.
+  const trocarAba = (id) => {
+    if (id !== view) gravarPosicao(posicaoTelaRef.current, view, obraSel, { pageY: window.scrollY });
+    setView(id);
+  };
+  // Duplo clique numa tarefa da Medição: abre a Lista com ela selecionada e no meio da tela. Reaproveita o foco
+  // de Desfazer/"Editar tarefa" (histFocus), com `revelar` para a Lista abrir o grupo recolhido e limpar o
+  // filtro que escondam a tarefa. A Lista monta já com o foco pronto e o efeito dela roda na montagem.
+  const abrirTarefaNaLista = (id) => {
+    if (!id) return;
+    // Medição fechada guarda o item mesmo que a tarefa tenha saído do cronograma depois.
+    if (!etapas.some(e => e.id === id)) {
+      toast('Esta tarefa não existe mais no cronograma.', { tone: 'warning', icon: 'alert-triangle' });
+      return;
+    }
+    setHistFocus({ id, selecao: null, revelar: true, nonce: ++focusNonceRef.current });
+    trocarAba('lista');
+  };
+  // O foco vale uma vez só. Sem isto, a Lista remontada (Lista, Gantt, Lista) repetiria o foco antigo e, com
+  // `revelar`, limparia de novo os filtros que a pessoa acabou de aplicar. Sair da Lista consome o foco; não
+  // mexe em quem pede foco de outra aba (Desfazer no Gantt, "Editar tarefa"): esses entram na Lista com a aba
+  // já trocada, e o efeito só roda quando a aba muda.
+  React.useEffect(() => { if (view !== 'lista') setHistFocus(null); }, [view]);
 
   // Carrega vínculos orçamento × cronograma para a obra selecionada
   React.useEffect(() => {
@@ -2941,6 +3142,7 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
       }
     }
     setConflito(false);   // recarregou do banco: baseline atualizada, conflito resolvido
+    setRealce(null);      // obra nova ou recarga: o realce era da edição de antes (e os ids TSK-xxx se repetem entre obras)
     const marca = {};
     cargaRef.current = marca;
     carregar().finally(() => { if (cargaRef.current === marca) cargaRef.current = null; });
@@ -3084,6 +3286,20 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
   const obraSelRef = React.useRef(obraSel);
   obraSelRef.current = obraSel;
 
+  // Atalho "Distribuir pesos" do menu da Lista. O Orçamento × Cronograma lê o cronograma do banco, então antes de
+  // sair espera a gravação agendada terminar (debounce de 800 ms). Se ela não terminar (sem rede, conflito), a
+  // pessoa fica aqui, em vez de abrir lá uma versão sem a edição que acabou de fazer.
+  const irParaDistribuicao = async (etapaId) => {
+    const obra = obraSel;
+    for (let i = 0; i < 30 && temGravacaoPendente(); i += 1) await new Promise(r => setTimeout(r, 100));
+    if (temGravacaoPendente()) {
+      toast('Há alterações ainda não gravadas nesta obra. Espere a gravação terminar para abrir a distribuição de pesos.', { tone: 'warning', icon: 'alert-triangle', duration: 6000 });
+      return;
+    }
+    if (obraSelRef.current !== obra) return; // trocou de obra durante a espera
+    onAbrirDistribuicao({ obraId: obra, etapaId });
+  };
+
   // Voltar para a tela (outra aba, outra janela, ou o cache da sessão): se o banco mudou e não há
   // nada desta tela por gravar, relê. É o caso de salvar pesos no Orçamento × Cronograma em outra
   // aba: sem isto, a próxima gravação da Lista (ex.: excluir uma tarefa) era recusada pela trava,
@@ -3112,13 +3328,44 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
       conferindoVersaoRef.current = false;
     }
   };
+  // Os vínculos (e o valor dos itens do orçamento) também mudam fora desta tela: no Orçamento × Cronograma, ou ao
+  // editar o orçamento. Isso não mexe em cronogramas.updated_at, então a conferência de versão acima não os vê, e a
+  // Lista restaurada do cache (ou numa aba que ficou aberta) seguia com o valor vinculado de antes. Relê SÓ os
+  // vínculos e troca na tela apenas se mudaram (vinculosPure), sem recarregar o cronograma nem perder o que está aberto.
+  const revalidarVinculosRef = React.useRef(null);
+  const ultimaLeituraVinculosRef = React.useRef(0);
+  const vinculosAtuaisRef = React.useRef(vinculos);
+  vinculosAtuaisRef.current = vinculos;
+  revalidarVinculosRef.current = async (forcar = false) => {
+    const obra = obraSel;
+    if (!obra || loadedObraId !== obra || cronogramaErro || dadosDoAparelho || cargaRef.current) return;
+    const agora = Date.now();
+    if (!forcar && agora - ultimaLeituraVinculosRef.current < 15000) return; // o foco da janela vai e volta toda hora
+    ultimaLeituraVinculosRef.current = agora;
+    const antes = vinculosAtuaisRef.current;
+    const { data, error } = await vinculoService.listarPorObra(obra);
+    if (error || !data) return; // sem rede: fica como está
+    if (obraSelRef.current !== obra || vinculosAtuaisRef.current !== antes) return; // trocou de obra ou mudou aqui durante a leitura
+    if (!vinculosMudaram(antes, data, itemValor)) return;
+    const m = {};
+    data.forEach(v => { if (v.orcamento_itens) m[v.orcamento_item_id] = itemValor(v.orcamento_itens); });
+    setVinculos(data);
+    setOrcamentoItensMap(m);
+    vinculosOrigemRef.current = { obra, doBanco: true };
+    if (hideChrome) offlineCache.gravar('vinculos', obra, { vinculos: data, orcamentoItensMap: m });
+  };
   React.useEffect(() => {
     if (!loadedObraId || conferirAposCacheRef.current !== loadedObraId) return;
     conferirAposCacheRef.current = null;
     conferirVersaoRef.current?.();
+    revalidarVinculosRef.current?.(true); // restaurou do cache: os vínculos de lá podem estar velhos
   }, [loadedObraId]);
   React.useEffect(() => {
-    const aoVoltar = () => { if (document.visibilityState === 'visible') conferirVersaoRef.current?.(); };
+    const aoVoltar = () => {
+      if (document.visibilityState !== 'visible') return;
+      conferirVersaoRef.current?.();
+      revalidarVinculosRef.current?.();
+    };
     document.addEventListener('visibilitychange', aoVoltar);
     window.addEventListener('focus', aoVoltar);
     return () => {
@@ -3319,6 +3566,17 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
       setAvisoConflito(true);
       return;
     }
+    // Rede de segurança contra vínculo cruzado (A depende de B e B de A, ou por cadeia), como no Project:
+    // cada tela já descarta o vínculo que fecha ciclo e avisa, mas uma alteração em lote (colar duas linhas
+    // que se ligam entre si, por exemplo) pode escapar da conferência por tarefa. Ciclo que já existia nos
+    // dados não conta, então editar outra coisa nunca é barrado por ele. `etapas` ainda é o estado anterior.
+    if (etapas.length) {
+      const emCiclo = ciclosNovos(etapas, novas);
+      if (emCiclo.length) {
+        toast(mensagemDeCiclosNovos(novas, emCiclo), { tone: 'warning', icon: 'alert-triangle' });
+        return;
+      }
+    }
     // Exclusão com itens do orçamento vinculados (ExcluirTarefasModal): mover ou remover os
     // vínculos fica para DEPOIS da gravação da exclusão (ver processarAcoesVinculo).
     if (opts.vinculos) acoesVinculoPendentesRef.current.push({ ...opts.vinculos, obra: obraSel });
@@ -3387,6 +3645,10 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
       histRowHeightsRef.current = hr;
       hidxRef.current = h.length - 1;
     }
+    // Realce do que esta edição mudou (comparando o estado de antes com o final, já com as sucessoras
+    // recalculadas). Expandir/recolher grupo (skipHistory) não é edição: não mexe no realce de antes.
+    // `semRealce`: alteração em massa (deslocar o projeto inteiro) que pintaria a lista toda de azul.
+    if (!opts.skipHistory) setRealce(opts.semRealce ? null : realcarAlteracoes(etapas, clean));
     setEtapas(clean);
     D.cronograma[obraSel] = clean;
     // O toast reflete o RESULTADO real da persistência (após o await), não a intenção.
@@ -3447,7 +3709,7 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
       ...e,
       inicio: e.inicio + deltaDias,
       ...(e.restricaoData ? { restricaoData: offsetToISO(dateToOffset(e.restricaoData) + deltaDias) } : {}),
-    })));
+    })), { semRealce: true });   // mexe em TODAS as tarefas: realçar tudo não diria nada
     toast('Data de início do projeto atualizada', { tone: 'success', icon: 'check' });
   };
 
@@ -3469,6 +3731,7 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
     const hiddenColsSnap = histHiddenColsRef.current[hidxRef.current] ?? [...hiddenCols];
     const rowHeightsSnap = histRowHeightsRef.current[hidxRef.current] ?? rowHeights;
     setEtapas(snap);
+    setRealce(realcarAlteracoes(prev, snap));   // realça o que o desfazer mudou; nunca sobra o realce da edição desfeita
     setCustomCols(colsSnap);
     setFeriadosCfg(feriadosSnap);
     setHiddenCols(new Set(hiddenColsSnap));
@@ -3498,6 +3761,7 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
     const hiddenColsSnap = histHiddenColsRef.current[hidxRef.current] ?? [...hiddenCols];
     const rowHeightsSnap = histRowHeightsRef.current[hidxRef.current] ?? rowHeights;
     setEtapas(snap);
+    setRealce(realcarAlteracoes(prev, snap));   // realça o que o refazer mudou
     setCustomCols(colsSnap);
     setFeriadosCfg(feriadosSnap);
     setHiddenCols(new Set(hiddenColsSnap));
@@ -3582,13 +3846,13 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
           </div>
         </Modal>
       )}
-      {!hideChrome && (
+      {!hideChrome && !layoutMobileCompleto && (
       <div className="page-header">
         <div>
           <h1 className="page-title">Cronogramas</h1>
         </div>
         <div className="page-actions">
-          <select className="input" value={obraSel || ''} onChange={e => setObraSel(e.target.value)} style={{ minWidth: 200 }}>
+          <select className="input" value={obraSel || ''} onChange={e => escolherObra(e.target.value)} style={{ minWidth: 200 }}>
             {!obraSel && <option value="">Selecione uma obra</option>}
             {obras.map(o => (
               <option key={o.id} value={o.id}>{o.nome}</option>
@@ -3601,12 +3865,19 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
                 className={(view === a.id ? 'active' : '') + (a.locked ? ' locked' : '')}
                 title={a.locked ? 'Sem acesso a esta aba. Fale com o administrador.' : undefined}
                 aria-disabled={a.locked || undefined}
-                onClick={a.locked ? undefined : () => setView(a.id)}
+                onClick={a.locked ? undefined : () => trocarAba(a.id)}
               >{a.label}</button>
             ))}
           </div>
         </div>
       </div>
+      )}
+      {layoutMobileCompleto && !hideChrome && (
+        <CronogramaCabecalhoMobile
+          obras={obras} obraSel={obraSel} onObraChange={escolherObra}
+          abas={abasCronograma} view={view} onView={setView}
+          onAbrirMedicao={onAbrirMedicaoMobile && obraSel ? () => onAbrirMedicaoMobile(obraSel) : undefined}
+        />
       )}
 
       {isLoading
@@ -3632,9 +3903,12 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
                             display: 'grid', placeItems: 'center', margin: '0 auto 16px' }}>
                 <Icon name="calendar" size={28} />
               </div>
-              <h2 style={{ margin: '0 0 6px', fontSize: 18 }}>Nenhum cronograma criado</h2>
+              {/* Sem obra escolhida (é como o Cronograma abre) não é "obra sem cronograma": pede a escolha. */}
+              <h2 style={{ margin: '0 0 6px', fontSize: 18 }}>{obraSel ? 'Nenhum cronograma criado' : 'Selecione uma obra'}</h2>
               <div className="text-muted" style={{ maxWidth: 400, margin: '0 auto 20px', fontSize: 13.5 }}>
-                Esta obra ainda não possui cronograma. Adicione a primeira etapa para começar o planejamento.
+                {obraSel
+                  ? 'Esta obra ainda não possui cronograma. Adicione a primeira etapa para começar o planejamento.'
+                  : 'Escolha uma obra no seletor para ver o cronograma.'}
               </div>
               {obraSel && !readOnly && (
                 <button className="btn btn-primary" onClick={() => {
@@ -3648,8 +3922,48 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
               )}
             </div>
           )
+          : layoutMobileCompleto && view === 'lista' ? (
+            <React.Suspense fallback={<div className="text-muted" style={{ padding: 32, textAlign: 'center' }}>Carregando…</div>}>
+              <ListaMobile
+                key={obraSel}
+                etapas={etapas} onCommit={commit} readOnly={readOnly}
+                wbsMap={wbsMap} groupVals={groupVals} succMap={succByIdAll} avancoTotal={avancoTotal}
+                undo={undo} redo={redo}
+                canUndo={hidxRef.current > 0} canRedo={hidxRef.current < histRef.current.length - 1}
+              />
+            </React.Suspense>
+          )
+          : layoutMobileCompleto && view === 'gantt' ? (
+            <React.Suspense fallback={<div className="text-muted" style={{ padding: 32, textAlign: 'center' }}>Carregando…</div>}>
+              <LinhaDoTempoMobile
+                key={obraSel}
+                etapas={etapas} onCommit={commit} readOnly={readOnly}
+                wbsMap={wbsMap} groupVals={groupVals} succMap={succByIdAll} feriadosCfg={feriadosCfg}
+                baselines={baselines} reprogramacoes={reprogramacoes}
+                blVisivelId={blVisivelId} onSelectBaseline={setBlVisivelId} baselineEtapas={baselineEtapas}
+                undo={undo} redo={redo}
+                canUndo={hidxRef.current > 0} canRedo={hidxRef.current < histRef.current.length - 1}
+              />
+            </React.Suspense>
+          )
+          : layoutMobileCompleto && view === 'uso' ? (
+            <React.Suspense fallback={<div className="text-muted" style={{ padding: 32, textAlign: 'center' }}>Carregando…</div>}>
+              <UsoTarefaMobile key={obraSel} etapas={etapas} months={months} monthlyDist={monthlyDist} wbsMap={wbsMap} />
+            </React.Suspense>
+          )
+          : layoutMobileCompleto && view === 'curva' ? (
+            <React.Suspense fallback={<div className="text-muted" style={{ padding: 32, textAlign: 'center' }}>Carregando…</div>}>
+              <CurvaFisicaMobile
+                key={obraSel}
+                etapas={etapas} months={months} monthlyDist={monthlyDist} valorVinculadoMap={valorVinculadoMapFull}
+                baselines={baselines} blVisivelId={blVisivelId} onSelectBaseline={setBlVisivelId}
+                reprogramacoes={reprogramacoes} repVisivelId={repVisivelId} onSelectReprogramacao={setRepVisivelId}
+                selMonKey={selMonKey} setSelMonKey={setSelMonKey}
+              />
+            </React.Suspense>
+          )
           : (
-            <>
+            <LegadoMobile ativo={layoutMobileCompleto}>
               {/* KPIs — faixa de 5 (redesenho handoff). Dados reais onde há; mock sinalizado. */}
               {(() => {
                 const leaves = etapas.filter(e => !e.isGroup);
@@ -3740,7 +4054,7 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
                         </div>
                       </div>
                       <div className="card-body" style={{ padding: 0, flex: 1, minHeight: 0, overflow: 'hidden' }}>
-                        <GanttInterativo key={obraSel} obraId={obraSel} etapas={etapas} vinculos={vinculos} rowNumberMap={rowNumberMap} onCommit={commit} onConflitoOk={darOkConflitos} onConflitoOkDesfazer={desfazerOkConflito} undo={undo} redo={redo} canUndo={hidxRef.current > 0} canRedo={hidxRef.current < histRef.current.length - 1} baselineEtapas={baselineEtapas} feriadosCfg={feriadosCfg} onTaskSelect={id => { setDetailId(prev => prev === id ? null : id); setDetailTab('detalhes'); }} readOnly={readOnly} isAdmin={currentUser.isAdmin} customCols={customCols}
+                        <GanttInterativo key={obraSel} obraId={obraSel} posicaoRef={posicaoTelaRef}etapas={etapas} vinculos={vinculos} rowNumberMap={rowNumberMap} onCommit={commit} onConflitoOk={darOkConflitos} onConflitoOkDesfazer={desfazerOkConflito} undo={undo} redo={redo} canUndo={hidxRef.current > 0} canRedo={hidxRef.current < histRef.current.length - 1} baselineEtapas={baselineEtapas} feriadosCfg={feriadosCfg} onTaskSelect={id => { setDetailId(prev => prev === id ? null : id); setDetailTab('detalhes'); }} readOnly={readOnly} isAdmin={currentUser.isAdmin} customCols={customCols}
                           baselines={baselines} reprogramacoes={reprogramacoes}
                           blVisivelId={blVisivelId} onSelectBaseline={setBlVisivelId}
                           onCriarBaseline={() => setShowCriar(true)} onGerenciarBaselines={() => setShowGerenciar(true)}
@@ -3749,7 +4063,7 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
                           onProjectInfo={() => setShowProjInfo(true)}
                           onDataInicioProjeto={() => setShowDataInicio(true)}
                           obraNome={obra?.nome || 'Projeto'}
-                          pavimentosSalvos={pavimentosObra} onPavimentosCriados={salvarNovosPavimentos} onPavimentoExcluir={excluirPavimentoObra}
+                          pavimentosSalvos={pavimentosObra} onPavimentosCriados={salvarNovosPavimentos} onPavimentoExcluir={excluirPavimentoObra} onSalvarOrdemPavimentos={salvarOrdemPavimentos}
                           showProjSummary={viewCfg.projSummary} showSummaryTasks={viewCfg.summaryTasks}
                           onToggleProjSummary={() => setViewPref({ projSummary: !viewCfg.projSummary })}
                           onToggleSummaryTasks={() => setViewPref({ summaryTasks: !viewCfg.summaryTasks })}
@@ -3922,7 +4236,7 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
                               <div style={{ marginTop: 20, paddingTop: 16, borderTop: '1px solid var(--border)' }}>
                                 <button className="btn btn-ghost"
                                   style={{ width: '100%', justifyContent: 'center', gap: 6, fontSize: 12.5 }}
-                                  onClick={() => { focarTarefa(detailTask.id); setView('lista'); setDetailId(null); }}>
+                                  onClick={() => { focarTarefa(detailTask.id); trocarAba('lista'); setDetailId(null); }}>
                                   <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                                     <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
                                     <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
@@ -3980,7 +4294,11 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
                   canUndo={hidxRef.current > 0}
                   canRedo={hidxRef.current < histRef.current.length - 1}
                   focusTaskId={histFocus}
+                  posicaoRef={posicaoTelaRef}
                   selecaoRef={selecaoListaRef}
+                  onIrParaDistribuicao={onAbrirDistribuicao ? irParaDistribuicao : undefined}
+                  realce={realce}
+                  onLimparRealce={() => setRealce(null)}
                   vinculos={vinculos}
                   orcamentoItensMap={orcamentoItensMap}
                   readOnly={readOnly}
@@ -3996,7 +4314,7 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
                   onProjectInfo={() => setShowProjInfo(true)}
                   onDataInicioProjeto={() => setShowDataInicio(true)}
                   obraNome={obra?.nome || 'Projeto'}
-                  pavimentosSalvos={pavimentosObra} onPavimentosCriados={salvarNovosPavimentos} onPavimentoExcluir={excluirPavimentoObra}
+                  pavimentosSalvos={pavimentosObra} onPavimentosCriados={salvarNovosPavimentos} onPavimentoExcluir={excluirPavimentoObra} onSalvarOrdemPavimentos={salvarOrdemPavimentos}
                   showProjSummary={viewCfg.projSummary}
                   showSummaryTasks={viewCfg.summaryTasks}
                   onToggleProjSummary={() => setViewPref({ projSummary: !viewCfg.projSummary })}
@@ -4017,7 +4335,7 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
               )}
 
               {view === 'uso' && (
-                <UsoTarefaView etapas={etapas} months={months} monthlyDist={monthlyDist} obraId={obraSel} obraNome={obra?.nome || 'Projeto'} valorVinculadoMap={valorVinculadoMapFull} custoOrcadoMap={custoOrcadoMap} wbsMap={wbsMap} rowNumberMap={rowNumberMap} />
+                <UsoTarefaView etapas={etapas} months={months} monthlyDist={monthlyDist} obraId={obraSel} obraNome={obra?.nome || 'Projeto'} valorVinculadoMap={valorVinculadoMapFull} custoOrcadoMap={custoOrcadoMap} wbsMap={wbsMap} rowNumberMap={rowNumberMap} memoriaRef={usoMemoriaRef} />
               )}
 
               {view === 'medicao' && (
@@ -4030,12 +4348,16 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
                   obraNome={obra?.nome || 'Projeto'}
                   hideChrome={hideChrome}
                   pavimentosOrdem={pavimentosObra}
+                  onSalvarOrdemPavimentos={salvarOrdemPavimentos}
                   dadosDoAparelho={dadosDoAparelho}
                   onTentarConexao={() => recarregarCronograma()}
+                  memoriaRef={medicaoMemoriaRef}
+                  posicaoRef={posicaoTelaRef}
+                  onAbrirNaLista={hideChrome || layoutMobileCompleto || !abasCronogramaLiberadas.some(a => a.id === 'lista') ? undefined : abrirTarefaNaLista}
                 />
               )}
 
-            </>
+            </LegadoMobile>
           )
       }
 

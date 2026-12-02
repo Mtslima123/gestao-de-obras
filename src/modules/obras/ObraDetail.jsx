@@ -20,12 +20,16 @@ import { pavimentosFotosService } from '../../services/pavimentosFotos.service';
 import { offlineCache } from '../../services/offlineCache';
 import { offlineQueue } from '../../services/offlineQueue';
 import { fotosService } from './fotos.service';
+import { compressImagem, FOTO_LADO_MAIOR, FOTO_QUALIDADE } from './compressImagem';
 import { useSemRede, useRetryOnReconnect, connectivity, isNetworkError } from '../../utils/connectivity';
-import { ehFalhaPassageira } from '../../utils/offlinePure';
+import { ehFalhaPassageira, mensagemDeFalhaAoGuardar } from '../../utils/offlinePure';
 import { AvisoOffline } from '../../components/OfflineFallback';
 import { ordenarFotosPorPavimento, posicaoPavimento, moverNaLista, nomeDaCopia, inserirDepois, nomeArquivoFoto, nomesUnicos } from '../../utils/pavimentos';
 import { zipSync } from 'fflate';
 import { vinculoService, itemValor } from '../financeiro/vinculoService';import { capaCache } from '../../services/capaCache';
+// Casca mobile do Sistema Completo (só entra em ação com layoutMobileCompleto; ver ObraDetail).
+import { indicadoresDaObra } from '../mobile/full/obras/obraDetalhePure';
+const ObraDetalheMobile = React.lazy(() => import('../mobile/full/obras/ObraDetalheMobile').then(m => ({ default: m.ObraDetalheMobile })));
 
 // Obra Detail Page
 const { brl: brlD } = AppData;
@@ -827,7 +831,7 @@ const Fotos = ({ obra, readOnly = false, isAdmin = false, hideChrome = false }) 
     const lote = [];
     for (const file of files) {
       try {
-        const blob = await compressImagem(file, 1200, 0.82);
+        const blob = await compressImagem(file, FOTO_LADO_MAIOR, FOTO_QUALIDADE, 'maior-lado');
         // Limite no arquivo JÁ reduzido: antes era no original, e foto de câmera boa era
         // recusada sem precisar.
         if (blob.size > 5 * 1024 * 1024) {
@@ -848,7 +852,8 @@ const Fotos = ({ obra, readOnly = false, isAdmin = false, hideChrome = false }) 
       r = await fotosService.enfileirar(obra.id, metadados, lote);
     } catch (err) {
       // A gravação do lote é tudo ou nada: nada ficou guardado, então tentar de novo não duplica.
-      toast('Não foi possível guardar as fotos neste aparelho. Tente de novo.', { tone: 'danger' });
+      // Com o motivo do navegador (ex.: QuotaExceededError) em vez de um texto fixo que escondia a causa.
+      toast(mensagemDeFalhaAoGuardar(err), { tone: 'danger', duration: 12000 });
       throw err; // mantém o modal aberto com as fotos escolhidas (ver UploadFotoModal.handleSave)
     }
     // Aparelho não deixou guardar e as fotos subiram direto (ver fotosService.enfileirar).
@@ -1398,30 +1403,6 @@ const Fotos = ({ obra, readOnly = false, isAdmin = false, hideChrome = false }) 
   );
 };
 
-// ----- Helper de compressão de imagens -----
-// Aceita File ou Blob (a miniatura sai do blob já reduzido). Rejeita em vez de ficar
-// pendurada: arquivo que não decodifica deixava o botão em "Salvando…" pra sempre.
-function compressImagem(file, maxW = 1200, quality = 0.82) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(reader.error || new Error('falha ao ler a imagem'));
-    reader.onload = ev => {
-      const img = new Image();
-      img.onerror = () => reject(new Error('imagem inválida'));
-      img.onload = () => {
-        const scale = Math.min(1, maxW / img.width);
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.round(img.width * scale);
-        canvas.height = Math.round(img.height * scale);
-        canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
-        canvas.toBlob(b => (b ? resolve(b) : reject(new Error('falha ao comprimir a imagem'))), 'image/jpeg', quality);
-      };
-      img.src = ev.target.result;
-    };
-    reader.readAsDataURL(file);
-  });
-}
-
 // Campo Pavimento: lista suspensa FECHADA com os pavimentos cadastrados para as Fotos da
 // obra (modal "Pavimentos"). Não aceita texto livre. `atual` é o valor já gravado na foto
 // (edição): se não estiver mais no cadastro, entra como opção para não ser perdido ao salvar.
@@ -1723,6 +1704,16 @@ const UploadFotoModal = ({ obra, pavimentos = [], onGerenciarPavimentos, semRede
   const filesRef = React.useRef(files);
   filesRef.current = files;
 
+  // Foto aberta em tela cheia pra conferir antes de salvar (índice em `files`; null = fechada).
+  // O ref espelha o estado porque o Modal guarda o onClose da primeira renderização no
+  // listener de Esc: sem ele, Esc na foto aberta também fecharia o modal e perderia as fotos.
+  const [previewIdx, setPreviewIdx] = React.useState(null);
+  const previewIdxRef = React.useRef(null);
+  previewIdxRef.current = previewIdx;
+  const fecharModal = () => { if (previewIdxRef.current !== null) return; onClose(); };
+  // A legenda do visualizador mostra o que já foi preenchido no formulário.
+  const fotosPreview = files.map((f, i) => ({ id: i, url: f.preview, descricao: form.descricao, pavimento: form.pavimento, data: form.data }));
+
   // Revoga todos os objectURLs no unmount (usa ref pra pegar a lista mais recente,
   // já que o array final só é conhecido no momento do cleanup)
   React.useEffect(() => {
@@ -1779,7 +1770,8 @@ const UploadFotoModal = ({ obra, pavimentos = [], onGerenciarPavimentos, semRede
   };
 
   return (
-    <Modal title="Upload de Foto" onClose={onClose} draggable overlay={false}
+    <>
+    <Modal title="Upload de Foto" onClose={fecharModal} draggable overlay={false}
       footer={<>
         <button className="btn btn-ghost" onClick={onClose}>Cancelar</button>
         <button className="btn btn-primary" onClick={handleSave} disabled={saving}>
@@ -1812,7 +1804,8 @@ const UploadFotoModal = ({ obra, pavimentos = [], onGerenciarPavimentos, semRede
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
                 {files.map((f, i) => (
                   <div key={i} style={{ position: 'relative', width: 72, height: 72 }}>
-                    <img src={f.preview} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: 8 }} />
+                    <img src={f.preview} alt="" title="Ver foto" onClick={() => setPreviewIdx(i)}
+                      style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: 8, cursor: 'zoom-in' }} />
                     <button type="button" className="icon-btn"
                       style={{ position: 'absolute', top: -6, right: -6, width: 20, height: 20, background: 'var(--danger)', color: '#fff' }}
                       onClick={() => removerArquivo(i)}>
@@ -1838,7 +1831,7 @@ const UploadFotoModal = ({ obra, pavimentos = [], onGerenciarPavimentos, semRede
                 )}
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                {files.length} de {MAX_FOTOS} foto{MAX_FOTOS !== 1 ? 's' : ''} selecionada{files.length !== 1 ? 's' : ''} — mesma descrição e pavimento serão aplicados a todas.
+                {files.length} de {MAX_FOTOS} foto{MAX_FOTOS !== 1 ? 's' : ''} selecionada{files.length !== 1 ? 's' : ''} — mesma descrição e pavimento serão aplicados a todas. Toque na foto para ampliar.
               </div>
             </div>
           )
@@ -1861,6 +1854,15 @@ const UploadFotoModal = ({ obra, pavimentos = [], onGerenciarPavimentos, semRede
         </div>
       </div>
     </Modal>
+    {/* Portal pro body, como o próprio Modal: ele já sai por portal (z-index 100), então um
+        visualizador montado no meio da página ficaria atrás dele se algum ancestral formasse
+        contexto de empilhamento, e o position:fixed dentro de contêiner com rolagem tem o
+        bug de posicionamento relativo ao contêiner em alguns navegadores móveis. */}
+    {previewIdx !== null && files[previewIdx] && createPortal(
+      <FotoLightbox fotos={fotosPreview} idx={previewIdx} onNavigate={setPreviewIdx} onClose={() => setPreviewIdx(null)} />,
+      document.body
+    )}
+    </>
   );
 };
 
@@ -1992,6 +1994,23 @@ const HeroImage = ({ obra, onObraUpdate, isAdmin = false }) => {
     setPos({ x: nx, y: ny });
   };
   const onFrameMouseUp = () => { isDraggingRef.current = false; };
+  // Mesmo arrasto da janela de recorte, por toque (celular): o mouse sozinho não funciona no toque.
+  const onWindowTouchStart = (ev) => {
+    ev.stopPropagation();
+    const t = ev.touches[0];
+    isDraggingRef.current = true;
+    dragOriginRef.current = { x: t.clientX, y: t.clientY };
+    dragStartPosRef.current = { ...pos };
+  };
+  const onFrameTouchMove = (ev) => {
+    if (!isDraggingRef.current) return;
+    const t = ev.touches[0];
+    const dx = t.clientX - dragOriginRef.current.x;
+    const dy = t.clientY - dragOriginRef.current.y;
+    const nx = excessW > 0 ? Math.min(100, Math.max(0, dragStartPosRef.current.x + (dx / excessW) * 100)) : dragStartPosRef.current.x;
+    const ny = excessH > 0 ? Math.min(100, Math.max(0, dragStartPosRef.current.y + (dy / excessH) * 100)) : dragStartPosRef.current.y;
+    setPos({ x: nx, y: ny });
+  };
 
   // Bucket privado: a capa é exibida via URL assinada do caminho determinístico.
   React.useEffect(() => {
@@ -2064,6 +2083,9 @@ const HeroImage = ({ obra, onObraUpdate, isAdmin = false }) => {
       onMouseMove={onFrameMouseMove}
       onMouseUp={onFrameMouseUp}
       onMouseLeave={onFrameMouseUp}
+      onTouchMove={onFrameTouchMove}
+      onTouchEnd={onFrameMouseUp}
+      onTouchCancel={onFrameMouseUp}
       style={{ cursor: adjustMode ? 'default' : (canUpload ? 'pointer' : 'default') }}
     >
       {src && <img src={src} alt={obra.nome} draggable={false} />}
@@ -2111,7 +2133,9 @@ const HeroImage = ({ obra, onObraUpdate, isAdmin = false }) => {
         <>
           <div
             onMouseDown={onWindowMouseDown}
+            onTouchStart={onWindowTouchStart}
             style={{
+              touchAction: 'none',
               position: 'absolute', left: winLeft, top: winTop, width: winW, height: winH,
               border: '2px solid #fff', borderRadius: 6,
               boxShadow: '0 0 0 2000px rgba(0,0,0,0.55)',
@@ -2148,7 +2172,10 @@ const HeroImage = ({ obra, onObraUpdate, isAdmin = false }) => {
 };
 
 // ----- Main ObraDetail -----
-const ObraDetail = ({ obra, userProfile, onBack, onObraUpdate, onObraDelete, onOpenCronograma, initialTab, initialCronoView, onTabChange, onCronoViewChange, hideChrome = false }) => {
+// layoutMobileCompleto: casca mobile do Sistema Completo (celular). Independente de hideChrome (modo foco de Fotos):
+// troca só o que se vê (capa, indicadores, abas, cronograma); dados, estado e os modais de editar/excluir são os mesmos.
+// onAbrirFotosMobile(obra): a aba Fotos abre o modo foco que já existe, em vez de montar a galeria do desktop.
+const ObraDetail = ({ obra, userProfile, onBack, onObraUpdate, onObraDelete, onOpenCronograma, initialTab, initialCronoView, onTabChange, onCronoViewChange, hideChrome = false, layoutMobileCompleto = false, onAbrirFotosMobile }) => {
   // Sempre abre em "Cronograma" ao entrar numa obra — antes ficava salvo em
   // sessionStorage sem distinguir qual obra, então abrir a obra B na aba "Fotos"
   // reaproveitava a aba que tinha ficado selecionada na obra A. `initialTab` é a
@@ -2340,9 +2367,30 @@ const ObraDetail = ({ obra, userProfile, onBack, onObraUpdate, onObraDelete, onO
     if (tabsLiberadas.length && !tabsLiberadas.some(t => t.id === tab)) setTab(tabsLiberadas[0].id);
   }, [tabsLiberadas, tab]);
 
+  const modoMobile = layoutMobileCompleto && !hideChrome;
+
   return (
     <>
-      {!hideChrome && (
+      {modoMobile && (
+        <React.Suspense fallback={<div className="content-loading"><span className="spinner" /></div>}>
+          <ObraDetalheMobile
+            obra={o}
+            capa={<HeroImage obra={o} onObraUpdate={onObraUpdate} isAdmin={isAdmin(userProfile)} />}
+            podeEditar={!!(onObraUpdate && onObraDelete && !readOnly && isAdmin(userProfile))}
+            onEditar={() => setShowEdit(true)}
+            onExcluir={() => setDeleteStep(1)}
+            indicadores={indicadoresDaObra({
+              obra: o, avancoFisico: heroStats.avancoFisico, planejadoHoje: heroStats.planejadoHoje,
+              financeiroPct, cronFinalISO, etapasLoaded,
+            })}
+            etapas={etapasObra} etapasLoaded={etapasLoaded} groupVals={groupValsObra} avancoFisico={heroStats.avancoFisico}
+            abas={tabs} aba={tab === 'fotos' ? 'cronograma' : tab} onAba={setTab}
+            onAbrirFotos={() => onAbrirFotosMobile?.(o)}
+            cronoView={cronoView} onCronoView={setCronoView} onOpenCronograma={onOpenCronograma}
+          />
+        </React.Suspense>
+      )}
+      {!hideChrome && !modoMobile && (
       <>
       <div className="page-header" style={{ marginBottom: 18 }}>
         <div>
@@ -2435,7 +2483,7 @@ const ObraDetail = ({ obra, userProfile, onBack, onObraUpdate, onObraDelete, onO
       </>
       )}
 
-      {tab === 'cronograma' && (
+      {!modoMobile && tab === 'cronograma' && (
         <>
           <div ref={cronoSentinelRef} aria-hidden="true" style={{ height: 0 }} />
           {cronoPinned && <div aria-hidden="true" style={{ height: cronoPinned.height }} />}
@@ -2579,7 +2627,7 @@ const ObraDetail = ({ obra, userProfile, onBack, onObraUpdate, onObraDelete, onO
           </div>
         </>
       )}
-      {tab === 'fotos' && <Fotos obra={o} readOnly={readOnly || abaSomenteLeitura(userProfile, 'obras', 'fotos')} isAdmin={isAdmin(userProfile)} hideChrome={hideChrome} />}
+      {!modoMobile && tab === 'fotos' && <Fotos obra={o} readOnly={readOnly || abaSomenteLeitura(userProfile, 'obras', 'fotos')} isAdmin={isAdmin(userProfile)} hideChrome={hideChrome} />}
 
       {showEdit && (
         <ObraFormModal

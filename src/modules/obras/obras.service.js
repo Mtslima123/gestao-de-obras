@@ -1,6 +1,7 @@
 import { supabase } from '../../services/supabase';
 import { auditoriaService } from '../admin/auditoria.service';
 import { friendlyError } from '../../utils/friendlyError';
+import { exigirLinhasGravadas } from '../../utils/linhasGravadasPure';
 
 const gerarIdUnico = async () => {
   for (let i = 0; i < 30; i++) {
@@ -63,10 +64,17 @@ export const obrasService = {
   // `dados` são SÓ os campos alterados (ver obraPatchPure.camposAlterados), nunca a linha
   // inteira: gravar a linha toda a partir de estado velho desfazia mudanças de outras telas
   // (BUG-016). Devolve a linha atual (`data`), que quem chama usa para atualizar a tela.
-  // `.single()` também faz um UPDATE que não alcançou nenhuma linha (RLS) virar erro, em vez
-  // de sucesso falso.
+  // Um UPDATE que não alcançou nenhuma linha (RLS) vira erro, em vez de sucesso falso.
   atualizar: async (id, dados) => {
-    const res = await supabase.from('obras').update(dados).eq('id', id).select().single();
+    // RLS que recusa o UPDATE devolve zero linhas sem erro: sem conferir, a tela dizia
+    // "Obra atualizada" e nada mudava no banco (ver utils/linhasGravadasPure.js). Por isso
+    // `.select()` em vez de `.single()`: a mensagem de permissão vem de exigirLinhasGravadas.
+    const bruto = exigirLinhasGravadas(
+      await supabase.from('obras').update(dados).eq('id', id).select(),
+      'Sem permissão para alterar esta obra.',
+    );
+    // Quem chama espera `data` como a linha (objeto), como o .single() devolvia.
+    const res = bruto.error ? bruto : { ...bruto, data: bruto.data[0] };
     const nome = res.data?.nome || dados.nome;
     if (!res.error) registrar({
       modulo: 'obras', acao: 'editou',
@@ -79,7 +87,10 @@ export const obrasService = {
   },
 
   excluir: async (id) => {
-    const res = await supabase.from('obras').delete().eq('id', id);
+    const res = exigirLinhasGravadas(
+      await supabase.from('obras').delete().eq('id', id).select('id'),
+      'Sem permissão ou a obra já foi excluída.',
+    );
     if (!res.error) registrar({
       modulo: 'obras', acao: 'excluiu',
       entidadeTipo: 'obra', entidadeId: String(id),

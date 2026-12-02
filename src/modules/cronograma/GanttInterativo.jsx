@@ -10,7 +10,7 @@ import { offsetToDate, offsetToISO, isoToBR, dateToOffset, workEnd, taskEnd, tas
 import { fmtBRL, computeAllWBS, effStatus, getVisibleEtapas, propagateDrag,
          updateParentBounds, formatDepList, verificarRestricoes,
          indentTasks, outdentTasks, createGroup, deleteTask, autoScheduleFromDeps,
-         nextEtapaId, nextDisplayId, emptyCustomCols, computeRowNumberMap, filtrarComAncestrais, comInicioFixado } from './scheduleEngine';
+         nextEtapaId, nextDisplayId, emptyCustomCols, computeRowNumberMap, filtrarComAncestrais, comInicioFixado, avancoExibido } from './scheduleEngine';
 import { PavimentosModal, ExcluirTarefasModal } from './cronogramaModais';
 import { etapasSemExcluidas, idsExcluidos, vinculosAfetados } from './exclusaoTarefasPure';
 import { TaskFormPanel } from './TaskFormPanel';
@@ -24,6 +24,7 @@ import { GM_START_YEAR, GM_START_MONTH, GM_TOTAL, GM_DAY_W, GM_BAR_H, GM_ROW_H,
          XLSX_HEADER_STYLE, XLSX_GROUP_ROW_STYLE, XLSX_TITLE_STYLE, XLSX_SUBTITLE_STYLE,
          aplicarEstiloLinha } from './cronogramaShared';
 import { classificarConflitos } from './conflitosOkPure';
+import { usePosicaoDaTela } from './usePosicaoDaTela';
 
 // Dropdown de linha de base com lista rolável (altura máxima + barra de rolagem),
 // para não crescer demais quando há muitas reprogramações salvas.
@@ -82,13 +83,27 @@ export const GanttInterativo = ({ etapas, rowNumberMap = {}, onCommit, undo, red
   vinculos = [],
   // custoOrcadoMap/groupVals calculados 1x em CronogramaFull (nunca desmonta ao trocar de
   // aba) e repassados por prop — evita recalcular sobre todas as etapas a cada remontagem.
-  custoOrcadoMap = {}, groupVals = {} }) => {
+  custoOrcadoMap = {}, groupVals = {},
+  // Posição de cada aba guardada no CronogramaFull (ver usePosicaoDaTela.js); sem ela o Gantt nasce no início.
+  posicaoRef = null }) => {
   const toast = useToast();
   // Número da LINHA (calha da Lista) de todas as tarefas: é o que o popover de conflitos e o texto de
   // Predecessora (export) mostram. `rowNumberMap` (prop) é o ID permanente, da coluna ID da lateral.
   const fullRowNumberMap = React.useMemo(() => computeRowNumberMap(etapas), [etapas]);
   const numeroDaLinha = (id) => fullRowNumberMap[id] ?? id;
-  const [selected,    setSel]      = React.useState(new Set());
+  // Voltar de outra aba devolve o Gantt onde foi deixado: rolagem da página e da grade e tarefas selecionadas.
+  // Só muda quando a pessoa rola/seleciona de novo; recarregar a página zera (ver usePosicaoDaTela.js).
+  const cRef      = React.useRef(null);
+  const selecionadasRef = React.useRef(null); // seleção mais recente, guardada ao sair da aba
+  const { salva: posicaoSalva } = usePosicaoDaTela({
+    memoriaRef: posicaoRef, chave: 'gantt', obraId, elementoRef: cRef,
+    coletarExtra: () => ({ selected: [...(selecionadasRef.current || [])] }),
+  });
+  const [selected,    setSel]      = React.useState(() => {
+    const salvas = posicaoSalva?.extra?.selected || [];
+    return new Set(salvas.filter(id => etapas.some(e => e.id === id))); // tarefa pode ter saído enquanto estava fora
+  });
+  selecionadasRef.current = selected;
   const [showTaskForm, setShowTaskForm] = React.useState(false); // painel "Formulário de Tarefa" (estilo Project)
   // Ctrl+1 abre/fecha o painel Detalhes (o mesmo atalho da Lista). Sem Shift nem Alt (AltGr+1 digita "¹"
   // no teclado ABNT2) e sem repetir enquanto a tecla fica pressionada.
@@ -110,6 +125,9 @@ export const GanttInterativo = ({ etapas, rowNumberMap = {}, onCommit, undo, red
   const [showCritical, setShowCritical] = React.useState(false);  // toggle "Caminho crítico"
   const [showToday, setShowToday] = React.useState(() => localStorage.getItem('ls_crono_gantt_hoje') !== '0'); // linha do "hoje"
   React.useEffect(() => { try { localStorage.setItem('ls_crono_gantt_hoje', showToday ? '1' : '0'); } catch { /* ignore */ } }, [showToday]);
+  // Checkbox "Linhas de dependência" (Mostrar/Ocultar): desliga as setas entre as barras. Ligado por padrão.
+  const [showDeps, setShowDeps] = React.useState(() => { try { return localStorage.getItem('ls_crono_gantt_deps') !== '0'; } catch { return true; } });
+  React.useEffect(() => { try { localStorage.setItem('ls_crono_gantt_deps', showDeps ? '1' : '0'); } catch { /* ignore */ } }, [showDeps]);
   // Faixa (ribbon) em abas — mesma da Lista. Aba compartilha a chave com a Lista.
   const [activeTab, setActiveTab] = React.useState(() => localStorage.getItem('ls_crono_ribbon_tab') || 'tarefa');
   React.useEffect(() => { try { localStorage.setItem('ls_crono_ribbon_tab', activeTab); } catch { /* ignore */ } }, [activeTab]);
@@ -136,7 +154,6 @@ export const GanttInterativo = ({ etapas, rowNumberMap = {}, onCommit, undo, red
   const [tooltip,     setTip]      = React.useState(null);
   const [draft,       setDraft]    = React.useState(null);
 
-  const cRef      = React.useRef(null);
   const etapasRef = React.useRef(etapas);  // ref para event handlers (evita closures stale)
   const dragged   = React.useRef(false);
   const ganttRef  = React.useRef(null);
@@ -211,6 +228,8 @@ export const GanttInterativo = ({ etapas, rowNumberMap = {}, onCommit, undo, red
   // Evita que tarefas fora do período atual fiquem completamente fora da tela
   React.useEffect(() => {
     if (!cRef.current) return;
+    // Voltando de outra aba a rolagem lateral já foi devolvida ao lugar onde a pessoa deixou (usePosicaoDaTela).
+    if (posicaoSalva) return;
     const folhas = etapas.filter(e => !e.isGroup);
     const minInicio = folhas.length ? Math.min(...folhas.map(e => e.inicio)) : today;
     const alvo = Math.min(today, minInicio);
@@ -611,7 +630,7 @@ export const GanttInterativo = ({ etapas, rowNumberMap = {}, onCommit, undo, red
           doc.text(nameStr, ML + 4 + indent, y + ROW_H / 2 + 1.8);
           // % de avanço numa coluna à esquerda (como no site), à direita da área de rótulos
           doc.setFontSize(6); doc.setTextColor(e.isGroup ? 15 : 90);
-          doc.text(`${Math.round(av)}%`, tlX - 2, y + ROW_H / 2 + 1.8, { align: 'right' });
+          doc.text(`${av}%`, tlX - 2, y + ROW_H / 2 + 1.8, { align: 'right' });
           doc.setFont('helvetica', 'normal');
 
           // Barra ou marco (offset relativo ao início visual da timeline)
@@ -693,6 +712,8 @@ export const GanttInterativo = ({ etapas, rowNumberMap = {}, onCommit, undo, red
     estimateSize: () => GM_ROW_H,
     overscan: 24, // buffer maior: rolagem rápida não expõe os spacers (linhas em branco)
     getItemKey: (i) => visible[i]?.id ?? i,
+    // Voltando de outra aba a janela já nasce na posição guardada, sem piscar no topo antes de rolar.
+    initialOffset: posicaoSalva?.top ?? 0,
   });
   const virtualize = visible.length > VIRT_MIN;
   const vItems  = rowVirt.getVirtualItems();
@@ -1208,6 +1229,10 @@ export const GanttInterativo = ({ etapas, rowNumberMap = {}, onCommit, undo, red
                       <input type="checkbox" checked={showTaskForm} onChange={() => setShowTaskForm(v => !v)} style={{ accentColor: 'var(--brand)' }} />
                       Detalhes
                     </label>
+                    <label title="Mostrar/ocultar as setas de dependência entre as barras" style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12, cursor: 'pointer', whiteSpace: 'nowrap' }}>
+                      <input type="checkbox" checked={showDeps} onChange={() => setShowDeps(v => !v)} style={{ accentColor: 'var(--brand)' }} />
+                      Linhas de dependência
+                    </label>
                   </div>
                   <div style={caption}>Mostrar/Ocultar</div>
                 </div>
@@ -1464,9 +1489,10 @@ export const GanttInterativo = ({ etapas, rowNumberMap = {}, onCommit, undo, red
             const pFim    = Math.max(...leaves.map(x => workEnd(x.inicio, x.dur)));
             const wt = (x) => custoOrcadoMap[x.id] || 0;
             const tp = leaves.reduce((s, x) => s + wt(x), 0);
-            const pAvanco = !tp
-              ? Math.round(leaves.reduce((s, x) => s + (x.avanco || 0), 0) / leaves.length)
-              : Math.round(leaves.reduce((s, x) => s + (x.avanco || 0) * wt(x), 0) / tp);
+            // Mesma regra dos grupos (uma casa decimal), para a linha do projeto não divergir deles.
+            const pAvanco = avancoExibido(!tp
+              ? leaves.reduce((s, x) => s + (x.avanco || 0), 0) / leaves.length
+              : leaves.reduce((s, x) => s + (x.avanco || 0) * wt(x), 0) / tp);
             const left  = posX(pInicio) + 3;
             const width = Math.max((pFim - pInicio) * zoomDayW - 6, 10);
             return (
@@ -1801,7 +1827,7 @@ export const GanttInterativo = ({ etapas, rowNumberMap = {}, onCommit, undo, red
                 <path d="M0,0.5 L6,3.5 L0,6.5 Z" fill="#d97706" />
               </marker>
             </defs>
-            {visible.map((e, i) =>
+            {(showDeps ? visible : []).map((e, i) =>
               (e.dep || []).map(depObj => {
                 const dId  = typeof depObj === 'string' ? depObj : depObj.id;
                 const tipo = typeof depObj === 'string' ? 'TI' : (depObj.tipo || 'TI');

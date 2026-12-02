@@ -7,12 +7,16 @@ import { formatBRL } from '../../utils/formatters';
 import { migrateEtapas, computeValorVinculadoMap } from '../cronograma/ganttUtils';
 import { parseBRL, computeIdMap } from '../cronograma/scheduleEngine';
 import { buildChildrenMap, flattenTree, noTravado, redistribuirPorValor } from './distribuirPesos';
-import { filtrarComSubarvore, folhasDaSubarvore, ancestraisDe } from './itensHierarquia';
+import { filtrarComSubarvore, folhasDaSubarvore, ancestraisDe, agruparVinculosPorGrupo } from './itensHierarquia';
 import { invalidateCronCache, _ocCache, _obrasComCronCache } from '../cronograma/cronogramaCache';
 import { mesmaVersao } from '../cronograma/etapasPatch';
 import { isAdmin } from '../../utils/permissions';
 import { logger } from '../../services/logger';
 import { friendlyError } from '../../utils/friendlyError';
+
+// Casca mobile do Sistema Completo (só entra em ação com layoutMobileCompleto; ver OrcamentoCronogramaScreen).
+const OrcamentoCronogramaMobile = React.lazy(() => import('../mobile/full/orcamentos/OrcamentoCronogramaMobile').then(m => ({ default: m.OrcamentoCronogramaMobile })));
+const DistribuirPesosMobile = React.lazy(() => import('../mobile/full/orcamentos/DistribuirPesosMobile').then(m => ({ default: m.DistribuirPesosMobile })));
 
 // ─── AutocompleteInput ────────────────────────────────────────────────────────
 const AutocompleteInput = ({ value, onChange, placeholder, suggestions, style }) => {
@@ -146,13 +150,14 @@ const TarefaCronogramaSelect = React.memo(({ etapas, rowNumberMap = {}, value, o
         style={{ width: '100%', marginBottom: dropdown ? 0 : 6 }}
       />
       {listVisible && (
-      <div ref={listRef} style={dropdown ? {
+      <div ref={listRef} data-lista-ajustavel={dropdown ? undefined : '1'} style={dropdown ? {
         position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 200,
         background: 'var(--surface)', border: '1px solid var(--border)',
         borderRadius: 6, boxShadow: '0 4px 12px rgba(0,0,0,0.12)',
         maxHeight: 260, overflowY: 'auto', marginTop: 2,
       } : {
-        maxHeight: 360,
+        // Altura ajustável pela alça do painel (ver useAlturaListasTopo); 360px sem ajuste.
+        maxHeight: 'var(--oc-lista-h, 360px)',
         overflowY: 'auto',
         border: '1px solid var(--border)',
         borderRadius: 6,
@@ -182,18 +187,23 @@ const TarefaCronogramaSelect = React.memo(({ etapas, rowNumberMap = {}, value, o
               style={{
                 padding: '7px 12px', cursor: disabled ? 'not-allowed' : 'pointer',
                 borderBottom: '1px solid var(--border-subtle)',
-                // Grupo entra depois de selecionado/destacado para não roubar esses estados; a barra
-                // à esquerda é o sinal que sobrevive aos três casos (transparente nas folhas, para alinhar).
-                background: sel ? 'var(--brand-tint)' : i === highlight ? 'var(--surface-muted)' : et.isGroup ? groupTint : 'transparent',
-                borderLeft: et.isGroup ? '3px solid var(--brand)' : '3px solid transparent',
+                // Selecionada = fundo cheio da cor da marca, texto branco e um ✓ no fim. Um tom claro não
+                // servia: os grupos já usam brand-100/50/tint, e a tarefa escolhida (um grupo de nível 2,
+                // por ex.) ficava igual às vizinhas. Grupo entra depois de selecionado/destacado para não
+                // roubar esses estados; a barra à esquerda é o sinal que sobrevive aos casos (transparente
+                // nas folhas, para alinhar).
+                background: sel ? 'var(--brand)' : i === highlight ? 'var(--surface-muted)' : et.isGroup ? groupTint : 'transparent',
+                borderLeft: sel ? '3px solid var(--brand-700)' : et.isGroup ? '3px solid var(--brand)' : '3px solid transparent',
+                color: sel ? '#fff' : undefined,
                 opacity: disabled ? 0.5 : 1,
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
-                <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--text-faint)', minWidth: 34 }}>{rowNumberMap[et.id] ?? et.id}</span>
-                <span style={{ paddingLeft: (et.nivel || 0) * 12, fontWeight: et.isGroup ? 700 : 400, color: et.isGroup ? 'var(--brand)' : undefined }}>{et.etapa}</span>
-                {et.isGroup && <span style={{ fontSize: 10, color: 'var(--brand)', background: 'var(--brand-tint)', borderRadius: 4, padding: '0 5px' }}>grupo</span>}
-                {pai && <span style={{ fontSize: 11, color: 'var(--text-faint)' }}>em {pai}</span>}
+                <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: sel ? 'rgba(255,255,255,.75)' : 'var(--text-faint)', minWidth: 34 }}>{rowNumberMap[et.id] ?? et.id}</span>
+                <span style={{ paddingLeft: (et.nivel || 0) * 12, fontWeight: sel || et.isGroup ? 700 : 400, color: sel ? '#fff' : et.isGroup ? 'var(--brand)' : undefined }}>{et.etapa}</span>
+                {et.isGroup && <span style={{ fontSize: 10, color: sel ? '#fff' : 'var(--brand)', background: sel ? 'rgba(255,255,255,.2)' : 'var(--brand-tint)', borderRadius: 4, padding: '0 5px' }}>grupo</span>}
+                {pai && <span style={{ fontSize: 11, color: sel ? 'rgba(255,255,255,.75)' : 'var(--text-faint)' }}>em {pai}</span>}
+                {sel && <Icon name="check" size={14} stroke={2.5} style={{ marginLeft: 'auto', flexShrink: 0 }} />}
               </div>
             </div>
           );
@@ -667,8 +677,8 @@ const ItensOrcamentoSelect = React.memo(({ itens, itensVinculadosIds, resumoIds,
         onChange={e => setBuscaItem(e.target.value)}
         style={{ width: '100%', marginBottom: 6 }}
       />
-      <div style={{
-        maxHeight: 360,
+      <div data-lista-ajustavel="1" style={{
+        maxHeight: 'var(--oc-lista-h, 360px)', // ajustável pela alça do painel (useAlturaListasTopo)
         overflowY: 'auto',
         border: '1px solid var(--border)',
         borderRadius: 6,
@@ -802,20 +812,82 @@ const useAlturaLista = (chave, padrao) => {
   };
 };
 
-const AlcaAltura = ({ alcaProps }) => (
+// Altura arrastável das DUAS listas do painel "Adicionar vínculo" (Itens do Orçamento e Tarefa do
+// Cronograma), pela alça entre esse painel e os de baixo. Ao contrário do useAlturaLista, não usa
+// useState: escreve direto na variável CSS --oc-lista-h do painel. A tela tem centenas de linhas (a
+// tabela de Vínculos cadastrados) e re-renderizar tudo a cada movimento do ponteiro travaria o
+// arraste. Sem valor salvo a variável não existe e as listas usam o padrão de 360px do próprio var().
+const LISTAS_TOPO_H_MIN = 120; // três ou quatro linhas legíveis
+const useAlturaListasTopo = (chave) => {
+  const painelEl = React.useRef(null);
+  const arrasto  = React.useRef(null); // { startY, startH, maxH, liveH } enquanto arrasta
+
+  // Ref de callback: o painel só monta depois de a obra carregar, então a altura salva é aplicada aqui.
+  const painelRef = React.useCallback((el) => {
+    painelEl.current = el;
+    if (!el) return;
+    try {
+      const salva = Number(localStorage.getItem(chave));
+      if (salva) el.style.setProperty('--oc-lista-h', salva + 'px');
+    } catch { /* sem armazenamento: fica o padrão */ }
+  }, [chave]);
+
+  const listas = () => [...(painelEl.current?.querySelectorAll('[data-lista-ajustavel]') || [])];
+
+  const iniciar = (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const ls = listas();
+    if (!ls.length) return;
+    e.preventDefault();
+    try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* ponteiro já solto */ }
+    const startH = Math.max(...ls.map(l => l.offsetHeight));
+    // Teto = o maior conteúdo: passar disso não faz o painel crescer e a alça "descolaria" do ponteiro.
+    const maxH = Math.max(startH, ...ls.map(l => l.scrollHeight + (l.offsetHeight - l.clientHeight)));
+    arrasto.current = { startY: e.clientY, startH, maxH, liveH: startH };
+  };
+  const mover = (e) => {
+    const r = arrasto.current;
+    if (!r || !painelEl.current) return;
+    r.liveH = Math.round(Math.min(r.maxH, Math.max(LISTAS_TOPO_H_MIN, r.startH + (e.clientY - r.startY))));
+    painelEl.current.style.setProperty('--oc-lista-h', r.liveH + 'px');
+  };
+  const terminar = () => {
+    const r = arrasto.current;
+    arrasto.current = null;
+    if (r && r.liveH !== r.startH) { try { localStorage.setItem(chave, String(r.liveH)); } catch { /* best-effort */ } }
+  };
+  const restaurar = () => {
+    painelEl.current?.style.removeProperty('--oc-lista-h');
+    try { localStorage.removeItem(chave); } catch { /* best-effort */ }
+  };
+
+  return {
+    painelRef,
+    alcaProps: { onPointerDown: iniciar, onPointerMove: mover, onPointerUp: terminar, onPointerCancel: terminar, onDoubleClick: restaurar },
+  };
+};
+
+// `style` opcional: a alça entre painéis ocupa exatamente o espaço (--gap) que havia entre eles.
+// `cor` opcional: no fundo da página (fora de um card) a pílula padrão quase some e ninguém acharia a alça.
+const AlcaAltura = ({ alcaProps, style, cor = 'var(--border)' }) => (
   <div
     role="separator"
     aria-orientation="horizontal"
     title="Arraste para ajustar a altura (duplo clique volta ao padrão)"
     {...alcaProps}
-    style={{ height: 16, flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'row-resize', touchAction: 'none', userSelect: 'none' }}
+    style={{ height: 16, flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'row-resize', touchAction: 'none', userSelect: 'none', ...style }}
   >
-    <div style={{ width: 40, height: 4, borderRadius: 2, background: 'var(--border)' }} />
+    <div style={{ width: 40, height: 4, borderRadius: 2, background: cor }} />
   </div>
 );
 
 // ─── OrcamentoCronogramaScreen ────────────────────────────────────────────────
-const OrcamentoCronogramaScreen = ({ obras = [], user, userProfile }) => {
+// layoutMobileCompleto: casca mobile do Sistema Completo (celular). Troca só o que se vê (obra, abas Vincular, Vínculos e
+// Resumo, folha de edição e folha de pesos); carga, gravação e regras seguem as mesmas daqui (a folha de pesos salva por
+// handleSalvarPesos, o mesmo do modal do desktop).
+// alvoInicial: { obraId, etapaId } vindo do menu da Lista (botão direito > Distribuir pesos). Escolhe a obra e abre a
+// distribuição do grupo assim que as etapas chegam; onAlvoConsumido() avisa o App para o pedido valer uma vez só.
+const OrcamentoCronogramaScreen = ({ obras = [], user, userProfile, layoutMobileCompleto = false, alvoInicial = null, onAlvoConsumido }) => {
   const toast = useToast();
 
   const [obraSel,    setObraSel]    = React.useState('');
@@ -845,6 +917,10 @@ const OrcamentoCronogramaScreen = ({ obras = [], user, userProfile }) => {
   const [vinculos,   setVinculos]   = React.useState([]);
   const [itens,      setItens]      = React.useState([]);
   const [etapas,     setEtapas]     = React.useState([]);
+  // De qual obra são as `etapas` que estão no estado. Ao trocar de obra, `obraSel` muda um render antes de a carga
+  // começar (e `loading` ainda é falso): sem este marcador, o alvo da Lista leria "etapas vazias" como "tarefa
+  // inexistente".
+  const [etapasDaObra, setEtapasDaObra] = React.useState('');
   const [loading,    setLoading]    = React.useState(false);
   const [saving,     setSaving]     = React.useState(false);
 
@@ -884,6 +960,8 @@ const OrcamentoCronogramaScreen = ({ obras = [], user, userProfile }) => {
   // crescendo com o modal, e passa a ter a escolhida pelo usuário depois de arrastar a alça.
   const vincLista = useAlturaLista('orc_cron_vinculados_h', 160);
   const addLista  = useAlturaLista('orc_cron_adicionar_h', null);
+  // Altura das duas listas do painel Adicionar vínculo (tela principal), pela alça abaixo dele.
+  const listasTopo = useAlturaListasTopo('orc_cron_listas_topo_h');
 
   // Estado do modal de distribuição de pesos (fator_peso das subtarefas de um grupo)
   const [salvandoPeso,      setSalvandoPeso]      = React.useState(false);
@@ -892,7 +970,7 @@ const OrcamentoCronogramaScreen = ({ obras = [], user, userProfile }) => {
 
   React.useEffect(() => {
     if (!obraSel) {
-      setVinculos([]); setItens([]); setEtapas([]);
+      setVinculos([]); setItens([]); setEtapas([]); setEtapasDaObra('');
       return;
     }
     let cancelado = false;
@@ -906,7 +984,7 @@ const OrcamentoCronogramaScreen = ({ obras = [], user, userProfile }) => {
         if (cancelado) return;
         const v = vincRes.data || [], it = itensRes.data || [], et = migrateEtapas(cronRes.data?.etapas || []);
         const updatedAt = cronRes.data?.updated_at ?? null;
-        setVinculos(v); setItens(it); setEtapas(et);
+        setVinculos(v); setItens(it); setEtapas(et); setEtapasDaObra(obraSel);
         etapasUpdatedAtRef.current = updatedAt;
         _ocCache[obraSel] = { vinculos: v, itens: it, etapas: et, updatedAt };
         setLoading(false);
@@ -918,7 +996,7 @@ const OrcamentoCronogramaScreen = ({ obras = [], user, userProfile }) => {
       // _ocCache nunca expira sozinho, e um DELETE feito na Lista salva no banco de forma
       // assíncrona (debounce) — sem essa checagem, uma tarefa já excluída podia continuar
       // aparecendo aqui (ex.: Distribuir pesos) até a página inteira ser recarregada.
-      setVinculos(c.vinculos); setItens(c.itens); setEtapas(c.etapas); etapasUpdatedAtRef.current = c.updatedAt ?? null;
+      setVinculos(c.vinculos); setItens(c.itens); setEtapas(c.etapas); setEtapasDaObra(obraSel); etapasUpdatedAtRef.current = c.updatedAt ?? null;
       supabase.from('cronogramas').select('updated_at').eq('obra_id', obraSel).single().then(({ data }) => {
         if (cancelado) return;
         if (!mesmaVersao(data?.updated_at, c.updatedAt)) carregarFresco();
@@ -928,6 +1006,22 @@ const OrcamentoCronogramaScreen = ({ obras = [], user, userProfile }) => {
     carregarFresco();
     return () => { cancelado = true; };
   }, [obraSel]);
+
+  // Alvo vindo do menu da Lista (botão direito > Distribuir pesos): escolhe a obra e, quando as etapas dela estão no
+  // estado, abre a distribuição do grupo e consome o alvo (vale uma vez só). Se a tarefa não existe mais na obra
+  // (excluída entre o clique e a carga), avisa em vez de abrir uma tela vazia.
+  React.useEffect(() => {
+    if (alvoInicial?.obraId) setObraSel(alvoInicial.obraId);
+  }, [alvoInicial]);
+  React.useEffect(() => {
+    if (!alvoInicial || obraSel !== alvoInicial.obraId || etapasDaObra !== alvoInicial.obraId) return;
+    if (etapas.some(e => e.id === alvoInicial.etapaId)) {
+      setDistribuirEtapaId(alvoInicial.etapaId);
+    } else {
+      toast('Não encontrei essa tarefa no Orçamento × Cronograma. Ela pode ter sido excluída.', { tone: 'warning', icon: 'alert-triangle', duration: 6000 });
+    }
+    onAlvoConsumido?.();
+  }, [alvoInicial, obraSel, etapasDaObra, etapas]);
 
   // Voltar para a aba: a Lista pode ter gravado o cronograma em outra aba (ex.: excluído uma
   // tarefa). Sem reler, esta tela seguia oferecendo a tarefa excluída e salvando pesos sobre a
@@ -1309,7 +1403,19 @@ const OrcamentoCronogramaScreen = ({ obras = [], user, userProfile }) => {
 
   // ── Dados do modal de edição ───────────────────────────────────────────────
   const editandoEtapa     = etapas.find(e => e.id === editandoEtapaId);
-  const vinculosEtapa     = vinculos.filter(v => v.etapa_id === editandoEtapaId);
+  const vinculosEtapa     = React.useMemo(
+    () => vinculos.filter(v => v.etapa_id === editandoEtapaId),
+    [vinculos, editandoEtapaId]
+  );
+  // Itens vinculados agrupados pelo grupo do orçamento a que pertencem (ver agruparVinculosPorGrupo).
+  // Só a exibição usa isso: "Excluir todos", "Mover" e a lixeira seguem trabalhando com vinculosEtapa.
+  const gruposVinculos = React.useMemo(
+    () => agruparVinculosPorGrupo(vinculosEtapa, itens, itemValor),
+    [vinculosEtapa, itens]
+  );
+  // Orçamento sem hierarquia (tudo cai em "Sem grupo"): um cabeçalho único não informa nada, então a
+  // lista fica plana como antes.
+  const mostrarCabecalhosGrupo = !(gruposVinculos.length === 1 && gruposVinculos[0].codigo === null);
   const itensNaoVinculados = itens.filter(it => {
     if (itensVinculadosIds.has(it.id)) return false; // já vinculado a alguma tarefa
     if (!buscaModalItem) return true;
@@ -1324,8 +1430,34 @@ const OrcamentoCronogramaScreen = ({ obras = [], user, userProfile }) => {
   const distribuirEtapa    = etapas.find(e => e.id === distribuirEtapaId) || null;
   const vinculosDistribuir = vinculos.filter(v => v.etapa_id === distribuirEtapaId);
 
+  const modoMobile = layoutMobileCompleto;
+
   return (
     <>
+      {modoMobile && (
+        <React.Suspense fallback={<div className="content-loading"><span className="spinner" /></div>}>
+          <OrcamentoCronogramaMobile
+            obras={obrasDisponiveis} obraSel={obraSel} onTrocarObra={setObraSel} loading={loading}
+            itens={itens} etapas={etapas} vinculos={vinculos} rowNumberMap={rowNumberMap}
+            itensVinculadosIds={itensVinculadosIds} resumoIds={resumoIds}
+            selItens={selItens} onToggleItem={toggleItem} onToggleVarios={toggleVarios} onLimparSelecao={limparSelecao}
+            selEtapa={selEtapa} onSelEtapa={setSelEtapa} etapasDisponiveis={etapasDisponiveis} saving={saving} onAdicionar={handleAdd}
+            filtroItem={filtroItem} onFiltroItem={setFiltroItem} filtroEtapa={filtroEtapa} onFiltroEtapa={setFiltroEtapa}
+            filtrados={filtrados} totalVinculado={totalVinculado}
+            ehAdmin={isAdmin(userProfile)} onPedirRemocao={setPendingRemove}
+            onAbrirEdicao={setEditandoEtapaId} onDistribuir={setDistribuirEtapaId} editandoEtapa={editandoEtapaId ? editandoEtapa : null}
+            vinculosEtapa={vinculosEtapa} itensNaoVinculados={itensNaoVinculados}
+            buscaModalItem={buscaModalItem} onBuscaModalItem={setBuscaModalItem}
+            novaTarefaId={novaTarefaId} onNovaTarefa={setNovaTarefaId} movendoTarefa={movendoTarefa} onMover={handleMoverVinculos}
+            confirmRemoveId={confirmRemoveId} onConfirmRemoveId={setConfirmRemoveId} onRemover={handleRemove}
+            confirmRemoveTodos={confirmRemoveTodos} onConfirmRemoveTodos={setConfirmRemoveTodos}
+            removendoTodos={removendoTodos} onRemoverTodos={handleRemoveTodos}
+            onVincularNoModal={handleAddVinculoModal} onFecharEdicao={fecharModal}
+          />
+        </React.Suspense>
+      )}
+      {!modoMobile && (
+      <>
       <div className="page-header">
         <div>
           <h1 className="page-title">Orçamento × Cronograma</h1>
@@ -1371,7 +1503,7 @@ const OrcamentoCronogramaScreen = ({ obras = [], user, userProfile }) => {
           {/* ── Adicionar novo vínculo ──────────────────────────────────────── */}
           {/* overflow visível: o dropdown "Tarefa do Cronograma" (position:absolute) não pode
               ser recortado pela borda do card (.card tem overflow:hidden por padrão) */}
-          <div className="card" style={{ marginTop: 'var(--gap)', overflow: 'visible' }}>
+          <div ref={listasTopo.painelRef} className="card" style={{ marginTop: 'var(--gap)', overflow: 'visible' }}>
             <div className="card-header">
               <div>
                 <div className="card-title">Adicionar vínculo</div>
@@ -1464,8 +1596,12 @@ const OrcamentoCronogramaScreen = ({ obras = [], user, userProfile }) => {
             </div>
           </div>
 
+          {/* Alça no vão entre o painel de cima e os de baixo: aumenta ou diminui as duas listas do
+              Adicionar vínculo. Ocupa o mesmo espaço (--gap) que havia ali, então o layout não muda. */}
+          <AlcaAltura alcaProps={listasTopo.alcaProps} style={{ height: 'var(--gap)' }} cor="var(--text-faint)" />
+
           {/* ── Vínculos cadastrados + Resumo lado a lado ─────────────────────── */}
-          <div style={{ display: 'flex', gap: 'var(--gap)', alignItems: 'stretch', flexWrap: 'wrap', marginTop: 'var(--gap)' }}>
+          <div style={{ display: 'flex', gap: 'var(--gap)', alignItems: 'stretch', flexWrap: 'wrap' }}>
           <div style={{ flex: '2 1 480px', minWidth: 0 }}>
           <div className="card">
             <div className="card-header" style={{ overflow: 'visible', height: 88, gap: 12 }}>
@@ -1695,49 +1831,82 @@ const OrcamentoCronogramaScreen = ({ obras = [], user, userProfile }) => {
               ) : (
                 <>
                   <div ref={vincLista.listaRef} style={{ border: '1px solid var(--border)', borderRadius: 6, maxHeight: vincLista.altura, overflowY: 'auto' }}>
-                    {vinculosEtapa.map(v => (
-                      <div key={v.id} style={{
-                        display: 'flex', alignItems: 'center', gap: 10,
-                        padding: '8px 12px', borderBottom: '1px solid var(--border-subtle)',
-                      }}>
-                        <span style={{ fontSize: 11.5, color: 'var(--text-muted)', flexShrink: 0, minWidth: 64, fontFamily: 'var(--font-mono)' }}>
-                          {v.orcamento_itens?.codigo || '—'}
-                        </span>
-                        <span style={{ flex: 1, fontSize: 13 }}>
-                          {v.orcamento_itens?.nome || <span style={{ color: 'var(--text-faint)' }}>Item removido</span>}
-                        </span>
-                        <span style={{ fontSize: 12, color: 'var(--text-soft)', flexShrink: 0, fontFamily: 'var(--font-mono)' }}>
-                          {formatBRL(itemValor(v.orcamento_itens))}
-                        </span>
-                        {confirmRemoveId === v.id ? (
-                          <>
-                            <button
-                              className="btn btn-danger"
-                              style={{ fontSize: 11.5, padding: '2px 10px', height: 26, flexShrink: 0 }}
-                              onClick={() => { setConfirmRemoveId(null); handleRemove(v.id); }}
-                            >
-                              Confirmar
-                            </button>
-                            <button
-                              className="btn btn-ghost"
-                              title="Cancelar"
-                              style={{ fontSize: 14, padding: 0, width: 26, height: 26, flexShrink: 0, lineHeight: 1, justifyContent: 'center' }}
-                              onClick={() => setConfirmRemoveId(null)}
-                            >
-                              ×
-                            </button>
-                          </>
-                        ) : isAdmin(userProfile) ? (
-                          <button
-                            className="icon-btn"
-                            title="Remover vínculo"
-                            onClick={() => setConfirmRemoveId(v.id)}
-                            style={{ color: 'var(--danger)', flexShrink: 0 }}
-                          >
-                            <Icon name="trash" size={13} />
-                          </button>
-                        ) : null}
-                      </div>
+                    {gruposVinculos.map((g, gi) => (
+                      <React.Fragment key={g.chave}>
+                        {/* Separador do grupo do orçamento (mesmo visual do cabeçalho de tarefa pai em
+                            "Vincular tarefas"). Sticky: com dezenas de itens, o grupo da linha que está
+                            na tela continua visível no topo da lista (os cabeçalhos têm a mesma altura e
+                            fundo opaco, então o mais novo cobre o anterior). O cabeçalho não tem lixeira;
+                            o botão invisível (mesma classe, mesma largura) mantém o subtotal alinhado com
+                            o valor das linhas. */}
+                        {mostrarCabecalhosGrupo && (
+                          <div title={g.caminho || undefined} style={{
+                            position: 'sticky', top: 0, zIndex: 1,
+                            display: 'flex', alignItems: 'center', gap: 10,
+                            padding: '6px 12px', background: 'var(--brand-50)',
+                            borderTop: gi === 0 ? 'none' : '1px solid var(--border)',
+                            borderBottom: '1px solid var(--border)',
+                            // --brand não é redefinido no tema escuro (azul sobre fundo azul-escuro some);
+                            // misturar com --text mantém o tom de marca no claro e fica legível no escuro.
+                            fontSize: 11.5, fontWeight: 700, color: 'color-mix(in srgb, var(--brand) 50%, var(--text))',
+                          }}>
+                            <span style={{ flex: 1 }}>
+                              {g.codigo
+                                ? <><span style={{ fontFamily: 'var(--font-mono)' }}>{g.codigo}</span>{'  '}{g.nome}</>
+                                : 'Sem grupo'}
+                              <span style={{ fontWeight: 500, color: 'var(--text-muted)' }}> ({g.vinculos.length})</span>
+                            </span>
+                            <span style={{ fontSize: 12, fontWeight: 600, flexShrink: 0, fontFamily: 'var(--font-mono)' }}>
+                              {formatBRL(g.valor)}
+                            </span>
+                            {isAdmin(userProfile) && <span className="icon-btn" aria-hidden="true" style={{ visibility: 'hidden', flexShrink: 0 }} />}
+                          </div>
+                        )}
+                        {g.vinculos.map(v => (
+                          <div key={v.id} style={{
+                            display: 'flex', alignItems: 'center', gap: 10,
+                            padding: '8px 12px', borderBottom: '1px solid var(--border-subtle)',
+                          }}>
+                            <span style={{ fontSize: 11.5, color: 'var(--text-muted)', flexShrink: 0, minWidth: 64, fontFamily: 'var(--font-mono)' }}>
+                              {v.orcamento_itens?.codigo || '—'}
+                            </span>
+                            <span style={{ flex: 1, fontSize: 13 }}>
+                              {v.orcamento_itens?.nome || <span style={{ color: 'var(--text-faint)' }}>Item removido</span>}
+                            </span>
+                            <span style={{ fontSize: 12, color: 'var(--text-soft)', flexShrink: 0, fontFamily: 'var(--font-mono)' }}>
+                              {formatBRL(itemValor(v.orcamento_itens))}
+                            </span>
+                            {confirmRemoveId === v.id ? (
+                              <>
+                                <button
+                                  className="btn btn-danger"
+                                  style={{ fontSize: 11.5, padding: '2px 10px', height: 26, flexShrink: 0 }}
+                                  onClick={() => { setConfirmRemoveId(null); handleRemove(v.id); }}
+                                >
+                                  Confirmar
+                                </button>
+                                <button
+                                  className="btn btn-ghost"
+                                  title="Cancelar"
+                                  style={{ fontSize: 14, padding: 0, width: 26, height: 26, flexShrink: 0, lineHeight: 1, justifyContent: 'center' }}
+                                  onClick={() => setConfirmRemoveId(null)}
+                                >
+                                  ×
+                                </button>
+                              </>
+                            ) : isAdmin(userProfile) ? (
+                              <button
+                                className="icon-btn"
+                                title="Remover vínculo"
+                                onClick={() => setConfirmRemoveId(v.id)}
+                                style={{ color: 'var(--danger)', flexShrink: 0 }}
+                              >
+                                <Icon name="trash" size={13} />
+                              </button>
+                            ) : null}
+                          </div>
+                        ))}
+                      </React.Fragment>
                     ))}
                   </div>
                   {/* Alça entre as duas listas: arrastar pra baixo mostra mais itens vinculados e
@@ -1811,6 +1980,9 @@ const OrcamentoCronogramaScreen = ({ obras = [], user, userProfile }) => {
         </Modal>
       )}
 
+      </>
+      )}
+
       {/* ── Confirmação: remover vínculo (lixeira da tabela) ────────────────── */}
       {pendingRemove && (
         <Modal
@@ -1841,17 +2013,21 @@ const OrcamentoCronogramaScreen = ({ obras = [], user, userProfile }) => {
       )}
 
       {/* ── Modal: Distribuir pesos das subtarefas ─────────────────────────── */}
-      {distribuirEtapa && (
-        <DistribuirPesosModal
-          etapa={distribuirEtapa}
-          etapas={etapas}
-          vinculos={vinculosDistribuir}
-          orcamentoItensMap={orcamentoItensMap}
-          saving={salvandoPeso}
-          onSave={handleSalvarPesos}
-          onClose={() => setDistribuirEtapaId(null)}
-        />
-      )}
+      {distribuirEtapa && (() => {
+        const propsDosPesos = {
+          etapa: distribuirEtapa,
+          etapas,
+          vinculos: vinculosDistribuir,
+          orcamentoItensMap,
+          saving: salvandoPeso,
+          onSave: handleSalvarPesos,
+          onClose: () => setDistribuirEtapaId(null),
+        };
+        // No celular a mesma distribuição vem como folha (cartões em vez de tabela); salva pelo mesmo handleSalvarPesos.
+        return modoMobile
+          ? <React.Suspense fallback={null}><DistribuirPesosMobile key={distribuirEtapa.id} {...propsDosPesos} /></React.Suspense>
+          : <DistribuirPesosModal {...propsDosPesos} />;
+      })()}
     </>
   );
 };

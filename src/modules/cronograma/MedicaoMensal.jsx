@@ -19,13 +19,21 @@ import {
 } from './cronogramaShared';
 import { passaFiltrosDeColuna } from './filtroColunasPure';
 import InputPercMedido from './InputPercMedido';
+import { OrdemPavimentosModal } from './cronogramaModais';
+import { pavimentosDoCronograma } from '../../utils/pavimentos';
 import {
   fmtPct100, computeDisciplinaInfo, buildItensMedicao, listarTarefasForaDoMes,
   parsePercInput, derivarStatus, computeArvoreMedicao, gruposParaNivel, computeTotaisMedicao,
   computeResumo, validarFechamento, validarAbertura, mergePercMedido, buildSnapshotFechamento, snapshotDeFechamento,
-  hidratarSnapshot, computeArvoreForaDoMes, detectarDefasagem, mesesDaMedicao, ordenarPavimentos, chavePavimento,
+  hidratarSnapshot, computeArvoreForaDoMes, detectarDefasagem, mesesDaMedicao, mesesDoSeletor, avaliarInicioMedicao, ordenarPavimentos, chavePavimento,
   aplicarAlteracoes, serializarItensRascunho, resultadoGravacaoCondicional, MSG_ERRO_CARGA_MEDICAO,
+  previstoDefasado, LIMITE_ANOTACAO, normalizarAnotacao, linhasDaAnotacao,
+  lerAnotacao, textoPuroDaAnotacao, anotacaoTemFormato, quebrarRunsEmLinhas, siRicoDoExcel, aplicarTextoRicoNoXlsx,
+  linhasPrevistoDefasado, ehDuploCliqueNaLinha, lerMemoriaMedicao, gravarMemoriaMedicao, escolherMesDaMedicao,
+  previstoDoRecorte,
 } from './medicaoMensalPure';
+import { usePosicaoDaTela } from './usePosicaoDaTela';
+import { EditorAnotacao } from './EditorAnotacao';
 
 // Medição Mensal — aba do módulo Cronograma. Gera a medição físico-financeira do
 // mês a partir dos itens do cronograma agendados no mês de referência (mesma
@@ -69,9 +77,10 @@ const MEDICAO_EXCEL_WCH = {
   servico: 12, descricao: 46, pavimento: 14, inicio: 12, termino: 12, dur: 7,
   peso: 10, executado: 13, medido: 11, valorAMedir: 16, valorMedido: 16,
 };
-// Alinhamento no PDF por coluna — texto (servico/descricao/pavimento) fica no padrão
-// (esquerda) do autoTable, só as numéricas/data precisam de override.
+// Alinhamento no PDF por coluna — só servico/descricao (texto longo) ficam no padrão (esquerda)
+// do autoTable; pavimento e datas são curtos e ficam centralizados sob o cabeçalho, que já é centralizado.
 const MEDICAO_PDF_ALIGN = {
+  pavimento: 'center', inicio: 'center', termino: 'center',
   dur: 'center', peso: 'center', executado: 'center', medido: 'center',
   valorAMedir: 'right', valorMedido: 'right',
 };
@@ -124,17 +133,23 @@ function ModalReabrirMedicao({ mesRefKey, salvando, onClose, onConfirmar }) {
   );
 }
 
+// Nome do estado da medição como a tela fala (o banco guarda 'rascunho' para a medição aberta).
+const STATUS_MEDICAO_TEXTO = { rascunho: 'aberta', fechada: 'fechada', aprovada: 'aprovada' };
+const textoMesComStatus = (m) => `${mesLabel(m.mes)} (${STATUS_MEDICAO_TEXTO[m.status] || m.status || 'sem estado'})`;
+
 // Define a partir de qual mês a medição da obra começa. Os meses anteriores saem da
 // cadeia de aprovação — pensado pra lançamento retroativo, em que os primeiros meses
 // do cronograma nunca vão ter medição. Não deixa escolher um mês que esconderia uma
-// medição já criada (a RPC definir_medicao_mes_inicial também recusa).
-function ModalMesInicial({ months, mesInicial, mesesComMedicao, salvando, onClose, onConfirmar }) {
+// medição já criada (a RPC definir_medicao_mes_inicial também recusa). A regra está em
+// avaliarInicioMedicao; aqui só vira texto. Exportado para o teste montar o modal sozinho.
+export function ModalMesInicial({ months, mesInicial, mesesComMedicao, salvando, onClose, onConfirmar }) {
   const [escolha, setEscolha] = React.useState(mesInicial || '');
-  const criadas = mesesComMedicao.map(m => m.mes_referencia);
-  const bloqueio = escolha
-    ? (criadas.some(k => k < escolha) ? `Já existe medição criada antes de ${mesLabel(escolha)}.` : '')
-    : (criadas.length ? 'A obra já tem medição criada: não dá para voltar ao primeiro mês do cronograma.' : '');
-  const semMudanca = (escolha || null) === (mesInicial || null);
+  const { semMudanca, impedem, voltandoAoCronograma, foraDoCronograma } = avaliarInicioMedicao({ escolha, mesInicial, mesesComMedicao, months });
+  const lista = impedem.map(textoMesComStatus).join(', ');
+  const bloqueio = !impedem.length ? ''
+    : voltandoAoCronograma
+      ? `A obra já tem medição criada: ${lista}. Não dá para voltar ao primeiro mês do cronograma.`
+      : `Já existe medição criada antes de ${mesLabel(escolha)}: ${lista}.`;
   return (
     <Modal
       title="Início da medição"
@@ -160,6 +175,16 @@ function ModalMesInicial({ months, mesInicial, mesesComMedicao, salvando, onClos
         e o primeiro mês abre direto. O cronograma não é alterado.
       </p>
       {bloqueio && <p style={{ fontSize: 12.5, color: 'var(--danger)', marginTop: 8 }}>{bloqueio}</p>}
+      {/* Medição de um mês que o cronograma atual não tem: o seletor da tela não lista esse mês,
+          então a pessoa não a enxerga e acha que "não existe medição". Aparece mesmo sem bloqueio
+          para que o aviso vermelho acima nunca pareça vir do nada. */}
+      {foraDoCronograma.length > 0 && (
+        <p style={{ fontSize: 12.5, color: 'var(--text-soft)', marginTop: 8 }}>
+          Medição fora do período do cronograma{months.length ? `, que começa em ${mesLabel(months[0].key)}` : ''}:{' '}
+          {foraDoCronograma.map(textoMesComStatus).join(', ')}. Esse mês não aparece na lista de meses,
+          mas conta para esta regra. Para liberar a mudança, peça ao TI para conferir e excluir essa medição.
+        </p>
+      )}
     </Modal>
   );
 }
@@ -216,6 +241,89 @@ function ModalDesaprovarMedicao({ mesRefKey, salvando, onClose, onConfirmar }) {
         seguinte, até aprovar novamente. O % medido continua travado — use "Reabrir medição"
         depois disso se também precisar editar os valores.
       </p>
+    </Modal>
+  );
+}
+
+// Texto do aviso "Atualizar previsto": o que ficou congelado na abertura e o que o cronograma
+// indica hoje, só para o(s) campo(s) que mudou(aram) (ver previstoDefasado).
+function textoPrevistoDesatualizado({ acumulado, mes }) {
+  return [
+    acumulado && `Previsto acumulado congelado em ${fmtPct100(acumulado.congelado)}; o cronograma hoje indica ${fmtPct100(acumulado.atual)}`,
+    mes && `Previsto do mês congelado em ${fmtPct100(mes.congelado)}; hoje ${fmtPct100(mes.atual)}`,
+  ].filter(Boolean).join(' · ');
+}
+
+// Confirmação do botão "Atualizar previsto" (medição aberta). Atualizar regrava o previsto do mês e o
+// acumulado e congela de novo, e não há como desfazer, então um clique errado não pode fazer isso sozinho.
+// São DUAS etapas: 1) o modal mostra de quanto para quanto cada previsto vai (as mesmas linhas do aviso
+// laranja, ver linhasPrevistoDefasado); 2) "Tem certeza?". Só o botão da 2ª etapa executa. Usa o overlay
+// padrão do Modal (Esc e clique fora cancelam), ao contrário dos modais vizinhos, que são sem fundo e só
+// fecham por Esc ou pelos botões.
+// O botão da 2ª etapa nasce travado por um instante: ele aparece no mesmo lugar do da 1ª, e sem a trava um
+// duplo clique (ou um clique repetido por engano) passaria pelas duas etapas de uma vez, que é justamente o
+// que a 2ª etapa quer evitar.
+const ESPERA_SEGUNDA_CONFIRMACAO_MS = 700;
+export function ModalAtualizarPrevisto({ mesRefKey, linhas, salvando, onClose, onConfirmar }) {
+  const [etapa, setEtapa] = React.useState(1);
+  const [liberado, setLiberado] = React.useState(false);
+  React.useEffect(() => {
+    if (etapa !== 2) return undefined;
+    setLiberado(false);
+    const t = setTimeout(() => setLiberado(true), ESPERA_SEGUNDA_CONFIRMACAO_MS);
+    return () => clearTimeout(t);
+  }, [etapa]);
+  const segunda = etapa === 2;
+  return (
+    <Modal
+      title="Atualizar previsto"
+      subtitle={mesLabel(mesRefKey)}
+      onClose={onClose}
+      footer={
+        <>
+          <div className="spacer" />
+          {segunda
+            ? <button className="btn btn-ghost" disabled={salvando} onClick={() => setEtapa(1)}>Voltar</button>
+            : <button className="btn btn-ghost" onClick={onClose}>Cancelar</button>}
+          {segunda
+            ? (
+              <button className="btn btn-danger" disabled={salvando || !liberado} onClick={onConfirmar}>
+                <Icon name="refresh-cw" size={14} />{salvando ? 'Atualizando…' : 'Sim, atualizar'}
+              </button>
+            )
+            : (
+              <button className="btn btn-dark" onClick={() => setEtapa(2)}>
+                <Icon name="refresh-cw" size={14} />Atualizar previsto
+              </button>
+            )}
+        </>
+      }
+    >
+      {segunda ? (
+        <p style={{ fontSize: 13.5, marginBottom: 8 }}>
+          <strong>Tem certeza?</strong> Os valores atuais do previsto serão substituídos e{' '}
+          <strong>não há como desfazer</strong>:
+        </p>
+      ) : (
+        <p style={{ fontSize: 13.5, color: 'var(--text-soft)', marginBottom: 8 }}>
+          O previsto desta medição está congelado desde que ela foi aberta. Ao confirmar, ele passa a
+          refletir o que o cronograma indica hoje:
+        </p>
+      )}
+      <ul style={{ margin: '0 0 10px', paddingLeft: 18, fontSize: 13.5 }}>
+        {linhas.map(l => (
+          <li key={l.chave}>
+            <strong>{l.rotulo}:</strong> de {fmtPct100(l.de)} para {fmtPct100(l.para)}
+          </li>
+        ))}
+      </ul>
+      {!segunda && (
+        <p style={{ fontSize: 13, color: 'var(--text-soft)' }}>
+          Só o previsto muda: o % medido, os itens, as observações, as anotações e o status da medição
+          ficam como estão. Os valores antigos deixam de existir nesta medição e o previsto volta a ficar
+          congelado nos novos.
+        </p>
+      )}
     </Modal>
   );
 }
@@ -616,12 +724,25 @@ function ModalIncluirTarefa({ candidatas, etapas, onClose, onConfirmar, mobileVi
 export default function MedicaoMensal({
   etapas, months, monthlyDist, monthlyTotals, valorVinculadoMap = {}, wbsMap, rowNumberMap = {},
   obraId, readOnly, currentUser, onEnviarAvanco,
-  reprogramacoes = [], obraNome = 'Projeto', hideChrome = false, pavimentosOrdem = [],
+  reprogramacoes = [], obraNome = 'Projeto', hideChrome = false, pavimentosOrdem = [], onSalvarOrdemPavimentos,
   // salvoEm do cronograma guardado no aparelho (sem internet, ver Cronograma.jsx), ou null.
   dadosDoAparelho = null, onTentarConexao,
+  // Objeto mutável guardado no CronogramaFull (que não desmonta ao trocar de aba): a tela deixa nele o que a
+  // pessoa estava vendo (mês, busca, pavimento, filtros de coluna, estrutura) e relê ao voltar. Não vai para
+  // localStorage de propósito: recarregar a página zera. Sem ele (uso avulso) a tela funciona como antes.
+  memoriaRef = null,
+  // Duplo clique numa tarefa: o CronogramaFull abre a Lista com ela selecionada. Ausente quando não faz sentido
+  // (modo foco/mobile, aba Lista bloqueada para o perfil).
+  onAbrirNaLista = null,
+  // Posição de cada aba guardada no CronogramaFull (ver usePosicaoDaTela.js): a rolagem da tabela e da página
+  // volta de onde a pessoa deixou. Sem ela (uso avulso) a tela nasce no início, como antes.
+  posicaoRef = null,
 }) {
   const toast = useToast();
   const isMobile = useIsMobile();
+  // A tabela só existe depois que os dados chegam; o helper espera o conteúdo crescer até a posição guardada.
+  const rolagemRef = React.useRef(null);
+  usePosicaoDaTela({ memoriaRef: posicaoRef, chave: 'medicao', obraId, elementoRef: rolagemRef });
   // O design mobile (accordion/cards) só vale dentro do "modo foco" do Mobile Gate
   // (hideChrome) — "Acessar sistema completo" sempre mostra a tabela clássica, não
   // importa a largura real da tela (isMobile sozinho não decide mais o layout).
@@ -635,11 +756,18 @@ export default function MedicaoMensal({
   // Chute inicial, só pra tela não nascer vazia enquanto listarMeses não volta do banco:
   // assim que a lista de medições chega, o efeito mais abaixo reposiciona no mês da
   // medição mais recente (ver autoMesRefObraRef).
-  const [mesRefKey, setMesRefKey] = React.useState(() => {
-    const salvo = carregarMesRefMedicao(obraId);
-    if (salvo && months.some(m => m.key === salvo)) return salvo;
-    return mesAtualOuUltimo(months);
+  // O que a pessoa deixou na tela ao sair desta aba (só da mesma obra), lido UMA vez na montagem. Cópia, porque
+  // o objeto da memória é regravado a cada mudança e `lembrado` só pode refletir o momento da montagem.
+  const [lembrado] = React.useState(() => {
+    const m = lerMemoriaMedicao(memoriaRef?.current, obraId);
+    return m ? { ...m } : null;
   });
+  const [mesRefKey, setMesRefKey] = React.useState(() => escolherMesDaMedicao({
+    lembrado: lembrado?.mesRefKey,
+    salvo: carregarMesRefMedicao(obraId),
+    months,
+    padrao: mesAtualOuUltimo(months),
+  }));
   React.useEffect(() => { if (obraId && mesRefKey) salvarMesRefMedicao(obraId, mesRefKey); }, [obraId, mesRefKey]);
   React.useEffect(() => {
     if (months.length && !months.some(m => m.key === mesRefKey)) setMesRefKey(months[months.length - 1].key);
@@ -703,11 +831,14 @@ export default function MedicaoMensal({
     return () => { vivo = false; sair(); };
   }, [obraId, mesRefKey]);
   const [salvando, setSalvando] = React.useState(false);
-  const [busca, setBusca] = React.useState('');
-  const [pavimento, setPavimento] = React.useState('Todos');
+  const [busca, setBusca] = React.useState(lembrado?.busca ?? '');
+  const [pavimento, setPavimento] = React.useState(lembrado?.pavimento ?? 'Todos');
+  const [ordemPavAberto, setOrdemPavAberto] = React.useState(false);
   // Filtros de coluna (menu da setinha no cabeçalho), no mesmo formato da Lista: por coluna, lista de valores
-  // marcados ou condição. Valem só para a tela, como busca e pavimento, e somem ao trocar de mês ou obra.
-  const [filtrosColuna, setFiltrosColuna] = React.useState({});
+  // marcados ou condição. Valem só para a tela, como busca e pavimento: somem ao trocar de mês ou obra e ao
+  // recarregar a página, mas sobrevivem à troca de aba (ver `memoriaRef`).
+  const [filtrosColuna, setFiltrosColuna] = React.useState(lembrado?.filtrosColuna ?? {});
+  const [mostrarConfirmPrevisto, setMostrarConfirmPrevisto] = React.useState(false);
   const [mostrarConfirmFechar, setMostrarConfirmFechar] = React.useState(false);
   const [mostrarConfirmReabrir, setMostrarConfirmReabrir] = React.useState(false);
   const [mostrarConfirmAprovar, setMostrarConfirmAprovar] = React.useState(false);
@@ -759,12 +890,12 @@ export default function MedicaoMensal({
   const [notaDrafts, setNotaDrafts] = React.useState({});
 
   // Grupos recolhidos (ids). Local: recolher aqui não mexe no cronograma.
-  const [collapsed, setCollapsed] = React.useState(() => new Set());
+  const [collapsed, setCollapsed] = React.useState(() => lembrado?.collapsed ?? new Set());
   // Último nível escolhido no select "Estrutura", só para o select mostrar o que foi
   // aplicado (em vez de sempre voltar a "Escolher…"). Some de novo assim que um chevron
   // é clicado à mão, porque nesse momento deixa de ser verdade que a árvore inteira está
   // naquele nível — ver alternarGrupo.
-  const [nivelEstrutura, setNivelEstrutura] = React.useState('');
+  const [nivelEstrutura, setNivelEstrutura] = React.useState(lembrado?.nivelEstrutura ?? '');
 
   // Recolher a faixa de filtros/ações — mesma ideia do ribbon da Lista, só que aqui é um
   // toggle único (sem abas). Persistido por navegador (não por obra: é preferência de tela).
@@ -778,6 +909,18 @@ export default function MedicaoMensal({
   const [exportando, setExportando] = React.useState(false);
   const [exportOpen, setExportOpen] = React.useState(false);
   const exportRef = React.useRef(null);
+  // Anotação livre da medição (botão "Anotações"): a janela edita um rascunho local e só grava no Salvar.
+  const [anotacaoAberta, setAnotacaoAberta] = React.useState(false);
+  const [anotacaoDraft, setAnotacaoDraft] = React.useState('');
+  const [salvandoAnotacao, setSalvandoAnotacao] = React.useState(false);
+  // Se a anotação sai no Excel/PDF: escolha no menu Exportar, por obra (marcada por padrão, e só vale
+  // quando a medição tem anotação) — mesmo padrão do exportHiddenCols logo abaixo.
+  const [exportarAnotacao, setExportarAnotacao] = React.useState(() => {
+    try { return localStorage.getItem(`medicao_export_anotacoes_${obraId}`) !== '0'; } catch { return true; }
+  });
+  React.useEffect(() => {
+    if (obraId) { try { localStorage.setItem(`medicao_export_anotacoes_${obraId}`, exportarAnotacao ? '1' : '0'); } catch { /* ignore */ } }
+  }, [exportarAnotacao, obraId]);
   // Quais colunas entram no Excel/PDF — mesmo padrão de usoHiddenCols (Cronograma.jsx,
   // aba Uso da Tarefa): Set persistido por obra, vazio por padrão (exporta tudo até
   // alguém desmarcar algo no popover "Colunas" do dropdown Exportar).
@@ -1105,7 +1248,10 @@ export default function MedicaoMensal({
   // que ficavam apontando pra um mês sem medição nenhuma. Só na 1ª carga de cada obra: a
   // ref impede de reposicionar o seletor depois, já que listarMeses roda de novo a cada
   // salvamento e jogaria o usuário de volta pra cá no meio da navegação.
-  const autoMesRefObraRef = React.useRef(null);
+  // Voltando de outra aba (há memória desta obra) a pessoa já está no mês que estava vendo: o salto para a
+  // medição mais recente vale só na 1ª entrada da obra desde que a página carregou. Sem isso ele pularia o mês
+  // lembrado e o reset por troca de mês (mais abaixo) apagaria os filtros que ela acabou de recuperar.
+  const autoMesRefObraRef = React.useRef(lembrado ? obraId : null);
   React.useEffect(() => {
     if (!obraId || autoMesRefObraRef.current === obraId) return;
     if (!months.length || !mesesComMedicao.length) return;
@@ -1141,6 +1287,8 @@ export default function MedicaoMensal({
   // A cadeia só conta do mês inicial da obra em diante: o 1º mês de medição fica sem
   // mesAnterior, então abre sem exigir aprovação/reprogramação dos meses de antes.
   const mesesCadeia = React.useMemo(() => mesesDaMedicao(months, mesInicial), [months, mesInicial]);
+  // Lista dos seletores de mês (computador e celular): sem os meses antes do início da medição.
+  const mesesNoSeletor = React.useMemo(() => mesesDoSeletor(months, mesInicial, statusPorMes), [months, mesInicial, statusPorMes]);
   const foraDoPeriodo = !!mesInicial && mesRefKey < mesInicial;
   const mesIdxAtual = mesesCadeia.findIndex(m => m.key === mesRefKey);
   const mesAnterior = mesIdxAtual > 0 ? mesesCadeia[mesIdxAtual - 1] : null;
@@ -1178,6 +1326,12 @@ export default function MedicaoMensal({
     () => ['Todos', ...ordenarPavimentos(itensTrabalho.map(i => i.pavimento), pavimentosOrdem)],
     [itensTrabalho, pavimentosOrdem]
   );
+  // Botão "Ordenar": precisa de pelo menos dois pavimentos com nome, de quem pode editar o
+  // cronograma e da gravação vinda do Cronograma. A janela lista TODOS os pavimentos das tarefas do
+  // cronograma (não só os deste mês, que são os do filtro acima), sem repetir: a ordem é uma só para
+  // todos os meses. "—" (sem pavimento) fica fora e sempre por último no filtro.
+  const pavimentosParaOrdenar = React.useMemo(() => pavimentosDoCronograma(etapas, pavimentosOrdem), [etapas, pavimentosOrdem]);
+  const podeOrdenarPavimentos = !readOnly && !!onSalvarOrdemPavimentos && pavimentosParaOrdenar.length > 1;
   // Nome que prevalece para cada pavimento (o do cadastro, se houver): " puc" na tarefa
   // aparece como "PUC", e o filtro compara pela mesma chave (chavePavimento), não pelo texto cru.
   const nomePavimento = React.useMemo(() => {
@@ -1302,7 +1456,8 @@ export default function MedicaoMensal({
   // (resumidas em 1 linha) — igual ao "Recolher tudo", mas só no nível 0: abrir uma
   // etapa (alternarGrupo) já mostra a subárvore inteira dela, sem subníveis colapsados
   // por baixo. Roda 1x por mesRefKey (a ref evita repetir ao só re-renderizar).
-  const autoColapsouMobileRef = React.useRef(null);
+  // Já começa marcado com o mês lembrado: o que a pessoa deixou recolhido/aberto não é sobrescrito na volta.
+  const autoColapsouMobileRef = React.useRef(lembrado?.mesRefKey ?? null);
   React.useEffect(() => {
     // Com pavimento escolhido a árvore fica toda aberta (escolherPavimento) — não recolhe de novo.
     if (mobileView && pavimento === 'Todos' && nivel0Ids.length > 0 && autoColapsouMobileRef.current !== mesRefKey) {
@@ -1314,7 +1469,7 @@ export default function MedicaoMensal({
   // Ao escolher um pavimento, tudo vem expandido: a árvore só mostra os pais das tarefas que
   // casam com o filtro, então abrir tudo mostra exatamente o que interessa. O estado de
   // expansão de antes fica guardado e volta ao escolher "Todos".
-  const antesDoPavimentoRef = React.useRef(null); // { collapsed, nivel }
+  const antesDoPavimentoRef = React.useRef(lembrado?.antesDoPavimento ?? null); // { collapsed, nivel }
   const escolherPavimento = (p) => {
     if (p === 'Todos') {
       const antes = antesDoPavimentoRef.current;
@@ -1328,11 +1483,30 @@ export default function MedicaoMensal({
     setPavimento(p);
   };
   // Trocar de mês descarta o filtro (o pavimento pode nem existir no mês novo) e o estado guardado.
+  // Só quando o mês ou a obra mudam DE VERDADE: o efeito também roda na montagem, e ao voltar de outra aba
+  // isso apagaria o que acabou de ser recuperado da memória. Trocar de OBRA com a tela aberta zera também
+  // busca e estrutura (tudo é da obra anterior), para a memória não carregar isso para a obra nova.
+  const contextoAnteriorRef = React.useRef({ obraId, mesRefKey });
   React.useEffect(() => {
+    const anterior = contextoAnteriorRef.current;
+    if (anterior.obraId === obraId && anterior.mesRefKey === mesRefKey) return;
+    contextoAnteriorRef.current = { obraId, mesRefKey };
     setPavimento('Todos');
     setFiltrosColuna({});
     antesDoPavimentoRef.current = null;
+    if (anterior.obraId !== obraId) {
+      setBusca('');
+      setCollapsed(new Set());
+      setNivelEstrutura('');
+    }
   }, [mesRefKey, obraId]);
+  // Deixa na memória do CronogramaFull o que a pessoa está vendo, para a próxima montagem desta aba (ver
+  // `lembrado`). É ref, não estado: digitar na busca não pode re-renderizar o CronogramaFull inteiro.
+  React.useEffect(() => {
+    gravarMemoriaMedicao(memoriaRef?.current, obraId, {
+      mesRefKey, busca, pavimento, filtrosColuna, collapsed, nivelEstrutura, antesDoPavimento: antesDoPavimentoRef.current,
+    });
+  }, [memoriaRef, obraId, mesRefKey, busca, pavimento, filtrosColuna, collapsed, nivelEstrutura]);
   // gruposParaNivel recolhe grupos de nivel >= alvo-1, então o alvo útil vai até o
   // nível do grupo mais fundo + 1. Acima disso nada recolhe, e a opção seria inócua.
   const nivelMax = React.useMemo(
@@ -1372,11 +1546,33 @@ export default function MedicaoMensal({
   const previstoMesPct = registro?.perc_previsto != null ? registro.perc_previsto : previstoMesPctAoVivo;
   const previstoAcumuladoExibido = registro?.perc_previsto_acumulado != null ? registro.perc_previsto_acumulado : resumo.previstoAcumulado;
 
+  // O que os cards mostram: o previsto do mês e o acumulado seguem o recorte da tela (pavimento, busca,
+  // filtros de coluna), como o executado do mês já seguia — senão o executado de um pavimento era comparado
+  // com o previsto da obra inteira. Só EXIBIÇÃO: o que é gravado e comparado (previstoMesPct,
+  // previstoMesPctAoVivo, previstoDesatualizado) continua da obra inteira.
+  const previstoRecorte = React.useMemo(() => previstoDoRecorte({
+    previstoMes: previstoMesPct,
+    previstoAcumulado: previstoAcumuladoExibido,
+    valorPrevistoRecorte: totais.valorPrevisto,
+    valorTotalBase,
+  }), [previstoMesPct, previstoAcumuladoExibido, totais.valorPrevisto, valorTotalBase]);
+
+  // O previsto congelado ficou diferente do que o cronograma indica hoje (valores ou datas mudaram
+  // depois da abertura). Continua congelado até alguém pedir: só oferece o "Atualizar previsto".
+  // Só medição aberta; sem valor da obra ou com a lista ainda carregando não há o que comparar
+  // (o previsto do mês sai da lista de itens, então fica de fora enquanto ela estiver vazia).
+  const previstoDesatualizado = React.useMemo(() => (
+    carregando || !(resumo.valorObra > 0) ? null : previstoDefasado(registro, {
+      percPrevisto: itensTrabalho.length ? previstoMesPctAoVivo : null,
+      percPrevistoAcumulado: resumo.previstoAcumulado,
+    })
+  ), [carregando, registro, itensTrabalho.length, previstoMesPctAoVivo, resumo.valorObra, resumo.previstoAcumulado]);
+
   // "Executado do mês" (KPI) usa resumo.executadoMesPct — o que foi medido nesta tela em R$
   // como fração da OBRA INTEIRA, não do valor deste mês (totais.med, que só mostra "quanto do
   // que cabia neste mês já foi medido" e pode chegar a 100% mesmo o mês valendo pouco da obra).
-  // Comparado contra previstoMesPct (mesma escala agora), não mais contra a constante 100.
-  const gapExecutado = previstoMesPct - resumo.executadoMesPct;
+  // Comparado contra o previsto do mês do mesmo recorte (mesma escala), não mais contra a constante 100.
+  const gapExecutado = previstoRecorte.mes - resumo.executadoMesPct;
   const validacao = React.useMemo(() => validarFechamento(itensTrabalho), [itensTrabalho]);
 
   // Tarefas cujo % medido diverge do avanço ATUAL do cronograma — só essas entram no
@@ -1814,6 +2010,70 @@ export default function MedicaoMensal({
     toast('Valores atualizados a partir do cronograma', { tone: 'success', icon: 'check' });
   };
 
+  // Botão "Atualizar previsto" (medição aberta): regrava o previsto do mês e o acumulado com o
+  // que o cronograma indica agora, sem gerar medição nova. Mexe SÓ nessas duas colunas (ver
+  // atualizarPrevistoRascunho): % medido, itens e status ficam como estão. Recalcula a partir de
+  // `montarDoCronograma` e não de itensTrabalho, pelo mesmo motivo da abertura (o estado da tela
+  // pode estar defasado no instante do clique).
+  const atualizarPrevisto = async () => {
+    if (somenteConsulta || semRede) { avisarSemInternet(); return; }
+    if (bloqueado) return;
+    setSalvando(true);
+    const itens = montarDoCronograma(new Set());
+    const valorTotalBaseFresco = itens.reduce((s, i) => s + (i.foraDoMes ? 0 : i.valor), 0);
+    const { data, error } = await medicaoMensalService.atualizarPrevistoRascunho(obraId, mesRefKey, {
+      percPrevisto: resumo.valorObra > 0 ? (valorTotalBaseFresco / resumo.valorObra) * 100 : 0,
+      percPrevistoAcumulado: resumo.previstoAcumulado,
+    });
+    setSalvando(false);
+    if (error) { toast('Não foi possível atualizar o previsto. Tente novamente.', { tone: 'danger' }); return; }
+    if (!data) { toast('Não foi possível atualizar: a medição já foi fechada ou você não tem permissão para editá-la.', { tone: 'warning' }); return; }
+    setRegistro(r => (r ? { ...r, perc_previsto: data.perc_previsto, perc_previsto_acumulado: data.perc_previsto_acumulado } : r));
+    toast('Previsto atualizado a partir do cronograma', { tone: 'success', icon: 'check' });
+  };
+  // O botão "Atualizar previsto" só ABRE a confirmação; quem grava é o botão do modal.
+  const linhasPrevisto = React.useMemo(() => linhasPrevistoDefasado(previstoDesatualizado), [previstoDesatualizado]);
+  const confirmarAtualizarPrevisto = async () => {
+    await atualizarPrevisto();
+    setMostrarConfirmPrevisto(false);
+  };
+  // Se o previsto deixou de divergir com o modal aberto (o cronograma voltou ao que era, ou a medição foi
+  // atualizada por outro caminho), fecha: sem isso o estado ficaria ligado e o modal reapareceria sozinho na
+  // próxima divergência.
+  React.useEffect(() => {
+    if (mostrarConfirmPrevisto && linhasPrevisto.length === 0) setMostrarConfirmPrevisto(false);
+  }, [mostrarConfirmPrevisto, linhasPrevisto]);
+
+  // Anotações da medição: texto livre do mês, além da observação de cada tarefa. `bloqueado` cobre
+  // medição fechada/aprovada, somente-leitura e ainda carregando: nesses casos a janela abre só para
+  // ler. Não leva os itens nem mexe no updated_at (ver salvarAnotacoes no service).
+  const anotacaoAtual = registro?.anotacoes || '';
+  // Só leitura na janela: sem medição aberta, fechada/aprovada ou sem permissão. (`bloqueado` também
+  // inclui "salvando outra coisa", que não pode piscar o botão e o campo.)
+  const anotacaoSoLeitura = readOnly || fechada || !registro;
+  const abrirAnotacao = () => { setAnotacaoDraft(anotacaoAtual); setAnotacaoAberta(true); };
+  // O texto da anotação guarda negrito e cor em marcas (ver lerAnotacao): o limite e a dica do botão usam
+  // só o que se vê.
+  const anotacaoAtualPura = textoPuroDaAnotacao(anotacaoAtual);
+  const anotacaoCaracteres = anotacaoAberta ? textoPuroDaAnotacao(anotacaoDraft).length : 0;
+  const anotacaoPassouLimite = anotacaoCaracteres > LIMITE_ANOTACAO;
+  const salvarAnotacao = async () => {
+    if (bloqueado || salvandoAnotacao) return;
+    if (somenteConsulta || semRede) { avisarSemInternet(); return; }
+    if (anotacaoPassouLimite) { toast(`A anotação passou de ${LIMITE_ANOTACAO} caracteres. Encurte o texto para salvar.`, { tone: 'warning' }); return; }
+    const texto = normalizarAnotacao(anotacaoDraft);
+    if (texto === normalizarAnotacao(anotacaoAtual)) { setAnotacaoAberta(false); return; } // nada mudou
+    setSalvandoAnotacao(true);
+    const { data, error, pendenteTI } = await medicaoMensalService.salvarAnotacoes(obraId, mesRefKey, texto);
+    setSalvandoAnotacao(false);
+    if (pendenteTI) { toast('Anotações ainda não foram liberadas no banco: aguardando o TI aplicar a atualização.', { tone: 'warning' }); return; }
+    if (error) { toast('Não foi possível salvar a anotação. Tente novamente.', { tone: 'danger' }); return; }
+    if (!data) { toast('Não foi possível salvar: a medição já foi fechada ou você não tem permissão para editá-la.', { tone: 'warning' }); return; }
+    setRegistro(r => (r ? { ...r, anotacoes: data.anotacoes } : r));
+    setAnotacaoAberta(false);
+    toast('Anotação salva', { tone: 'success', icon: 'check' });
+  };
+
   // Zera o % medido de todos os itens da medição (mantém a lista de itens/manuais como
   // está) — pra recomeçar o preenchimento do zero sem precisar reabrir/apagar a medição.
   const limparMedicao = async () => {
@@ -1903,7 +2163,16 @@ export default function MedicaoMensal({
     try {
       const mod  = await import('xlsx-js-style');
       const XLSX = mod.utils ? mod : mod.default; // interop: xlsx-js-style não expõe named exports estáticos como o `xlsx`
-      const HEADER_ROW  = 3;
+      // Anotação da medição (só se a pessoa marcou no menu Exportar e há texto): uma linha mesclada
+      // abaixo de "Gerado em", o que empurra o cabeçalho da tabela uma linha para baixo.
+      const anotacao    = exportarAnotacao ? normalizarAnotacao(anotacaoAtual) : '';
+      const anotacaoParas = anotacao ? lerAnotacao(anotacao) : [];
+      const anotacaoTexto = textoPuroDaAnotacao(anotacao);
+      // Anotação com negrito ou cor: a célula leva um marcador e, depois de gerar o arquivo, o texto formatado
+      // entra no .xlsx (a biblioteca só estiliza a célula inteira). Sem formato, segue como texto simples.
+      const MARCADOR_NOTA = '@@ANOTACAO_FORMATADA@@';
+      const anotacaoRica  = anotacaoTemFormato(anotacaoParas);
+      const HEADER_ROW  = anotacao ? 4 : 3;
       const linhas2     = linhasExport();
       const idxValorAMedir = exportColsVisiveis.indexOf('valorAMedir');
       const idxValorMedido = exportColsVisiveis.indexOf('valorMedido');
@@ -1960,6 +2229,7 @@ export default function MedicaoMensal({
       const rows = [
         [`Medição Mensal · ${obraNome} · ${mesLabel(mesRefKey)}`],
         [`Gerado em ${new Date().toLocaleDateString('pt-BR')}`],
+        ...(anotacao ? [[anotacaoRica ? MARCADOR_NOTA : `Anotações: ${anotacaoTexto}`]] : []),
         [],
         CABECALHOS,
         ...corpo,
@@ -1983,12 +2253,40 @@ export default function MedicaoMensal({
       ];
       ws['A1'].s = { ...XLSX_TITLE_STYLE };
       ws['A2'].s = { ...XLSX_SUBTITLE_STYLE };
+      if (anotacao) {
+        // O Excel não ajusta a altura de célula mesclada: estima pelas linhas que o texto ocupa na
+        // largura somada das colunas visíveis (cada quebra digitada conta como uma linha).
+        ws['!merges'].push({ s: { r: 2, c: 0 }, e: { r: 2, c: CABECALHOS.length - 1 } });
+        ws['A3'].s = { font: { sz: 10 }, alignment: { wrapText: true, vertical: 'top', horizontal: 'left' } };
+        const larguraTotal = exportColsVisiveis.reduce((s, id) => s + (MEDICAO_EXCEL_WCH[id] || 10), 0);
+        const nLinhas = linhasDaAnotacao(`Anotações: ${anotacaoTexto}`, Math.max(40, larguraTotal)).length;
+        ws['!rows'] = [];
+        ws['!rows'][2] = { hpt: Math.max(15, nLinhas * 13.5) };
+      }
       aplicarEstiloLinha(XLSX, ws, HEADER_ROW, CABECALHOS.length, XLSX_HEADER_STYLE);
       groupRowIdx.forEach(r => aplicarEstiloLinha(XLSX, ws, r, CABECALHOS.length, XLSX_GROUP_ROW_STYLE));
       aplicarEstiloLinha(XLSX, ws, totalRowIdx, CABECALHOS.length, XLSX_TOTAL_ROW_STYLE);
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, 'Medição');
-      XLSX.writeFile(wb, `medicao-mensal-${mesRefKey || 'mes'}.xlsx`);
+      const nomeArquivo = `medicao-mensal-${mesRefKey || 'mes'}.xlsx`;
+      let gravado = false;
+      if (anotacaoRica) {
+        try {
+          const bytes = XLSX.write(wb, { bookType: 'xlsx', type: 'array', bookSST: true });
+          const fflate = await import('fflate');
+          const novo = aplicarTextoRicoNoXlsx(bytes, MARCADOR_NOTA, siRicoDoExcel(anotacaoParas, 'Anotações: '), fflate);
+          const url = URL.createObjectURL(new Blob([novo], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+          const a = document.createElement('a');
+          a.href = url; a.download = nomeArquivo;
+          document.body.appendChild(a); a.click(); a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 2000);
+          gravado = true;
+        } catch { /* não deu para formatar a anotação: sai como texto simples logo abaixo */ }
+      }
+      if (!gravado) {
+        if (anotacaoRica) ws.A3.v = `Anotações: ${anotacaoTexto}`; // trocou o marcador pelo texto sem formato
+        XLSX.writeFile(wb, nomeArquivo);
+      }
     } catch {
       toast('Erro ao exportar para Excel', { tone: 'danger' });
     } finally {
@@ -2008,6 +2306,10 @@ export default function MedicaoMensal({
       doc.setFontSize(8); doc.setTextColor(130);
       doc.text(`Gerado em ${new Date().toLocaleDateString('pt-BR')}`, 14, 20);
       doc.setTextColor(0);
+
+      // Anotação da medição (só se marcada no menu Exportar e com texto): vai no FIM do documento, depois da
+      // tabela e do total geral (ver abaixo do autoTable), e não mais no topo.
+      const anotacao = exportarAnotacao ? normalizarAnotacao(anotacaoAtual) : '';
 
       const dados = linhasExport();
       const fmtD = (d) => (d ? d.toLocaleDateString('pt-BR') : '');
@@ -2068,6 +2370,44 @@ export default function MedicaoMensal({
           doc.setTextColor(0);
         },
       });
+      // Anotação no fim: começa logo abaixo da tabela e segue para uma página nova quando não cabe. As páginas
+      // novas levam o número da página como as da tabela (didDrawPage só roda nas páginas do autoTable).
+      if (anotacao) {
+        const passo = 8 * 1.25 * 0.3528; // fonte 8 pt com entrelinha 1,25, em mm
+        const limiteY = H - 14; // mesma margem de baixo da tabela
+        const novaPagina = () => {
+          doc.addPage();
+          doc.setFontSize(8); doc.setTextColor(150);
+          doc.text(`Página ${doc.internal.getNumberOfPages()}`, W - 20, H - 6);
+          doc.setTextColor(0);
+          return 20;
+        };
+        doc.setFontSize(8);
+        // Texto por trechos (negrito e cor de cada pedaço): a quebra mede cada palavra com a fonte que ela vai usar
+        // (negrito é mais largo).
+        const medirNota = (t, negrito) => { doc.setFont('helvetica', negrito ? 'bold' : 'normal'); return doc.getTextWidth(t); };
+        const linhasNota = quebrarRunsEmLinhas(lerAnotacao(anotacao), W - 28, medirNota);
+        let y = (doc.lastAutoTable?.finalY ?? 25) + 8;
+        // O título não fica sozinho no pé da página: precisa caber com as duas primeiras linhas do texto.
+        if (y + 4 + passo * Math.min(2, linhasNota.length) > limiteY) y = novaPagina();
+        doc.setFont('helvetica', 'bold');
+        doc.text('Anotações', 14, y);
+        y += 4;
+        linhasNota.forEach(linha => {
+          if (y > limiteY) y = novaPagina();
+          let x = 14;
+          linha.forEach(seg => {
+            const rgb = seg.cor ? [1, 3, 5].map(k => parseInt(seg.cor.slice(k, k + 2), 16)) : [0, 0, 0];
+            doc.setFont('helvetica', seg.negrito ? 'bold' : 'normal');
+            doc.setTextColor(rgb[0], rgb[1], rgb[2]);
+            doc.text(seg.texto, x, y);
+            x += doc.getTextWidth(seg.texto);
+          });
+          y += passo;
+        });
+        doc.setFont('helvetica', 'normal');
+        doc.setTextColor(0);
+      }
       doc.save(`medicao-mensal-${mesRefKey || 'mes'}.pdf`);
     } catch {
       toast('Erro ao exportar para PDF', { tone: 'danger' });
@@ -2193,7 +2533,7 @@ export default function MedicaoMensal({
               cronograma sem nenhuma relação com as medições, então não havia como saber
               quais meses já tinham sido abertos ou fechados. */}
           <select className="input" value={mesRefKey} onChange={e => setMesRefKey(e.target.value)} style={{ minWidth: 190 }}>
-            {months.map(m => {
+            {mesesNoSeletor.map(m => {
               const st = statusPorMes[m.key];
               const sufixo = st === 'aprovada' ? ' · aprovada' : st === 'fechada' ? ' · fechada' : st === 'rascunho' ? ' · aberta' : '';
               return <option key={m.key} value={m.key}>{mesLabel(m.key)}{sufixo}</option>;
@@ -2208,6 +2548,13 @@ export default function MedicaoMensal({
               <Icon name="calendar" size={14} />Início: {mesInicial ? mesLabel(mesInicial) : 'cronograma'}
             </button>
           )}
+          {/* Anotação livre da medição do mês (além da observação de cada tarefa). Sem medição aberta
+              não há onde gravar; fechada, só abre para ler (e só se já tiver texto). */}
+          <button type="button" className="btn btn-ghost" onClick={abrirAnotacao}
+            disabled={!registro || (anotacaoSoLeitura && !anotacaoAtual)}
+            title={anotacaoAtualPura || (registro ? 'Anotações da medição' : 'Abra a medição do mês para anotar')}>
+            <Icon name="message-square" size={14} className={anotacaoAtual ? 'mm-nota-flag' : ''} />Anotações
+          </button>
           <div ref={exportRef} style={{ position: 'relative' }}>
             <button type="button" className="btn btn-ghost" onClick={() => setExportOpen(o => !o)} disabled={exportando}>
               <Icon name="download" size={15} />{exportando ? 'Exportando…' : 'Exportar'}<Icon name="chevron-down" size={13} />
@@ -2223,6 +2570,13 @@ export default function MedicaoMensal({
                   <select className="input" value={pdfFormat} onChange={e => setPdfFormat(e.target.value)} style={{ width: '100%', marginTop: 4 }}>
                     {PDF_FORMATOS.map(f => <option key={f} value={f}>{f.toUpperCase()}</option>)}
                   </select>
+                </label>
+                {/* A anotação da medição sai nos dois formatos só se a pessoa quiser (e se houver texto). */}
+                <label title={anotacaoAtual ? undefined : 'Esta medição não tem anotação'}
+                  style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, padding: '8px 4px 0', cursor: anotacaoAtual ? 'pointer' : 'default', opacity: anotacaoAtual ? 1 : 0.55 }}>
+                  <input type="checkbox" checked={!!anotacaoAtual && exportarAnotacao} disabled={!anotacaoAtual}
+                    onChange={e => setExportarAnotacao(e.target.checked)} />
+                  Incluir anotações da medição
                 </label>
                 {/* Vale pros dois formatos (Excel e PDF) — mesmo padrão de "Colunas" da aba
                     Uso da Tarefa (Cronograma.jsx): Set de ocultas, persistido por obra. */}
@@ -2264,13 +2618,13 @@ export default function MedicaoMensal({
       </div>
 
       <div className="kpi-grid">
-        <KpiCard label="Previsto do mês" value={previstoMesPct} />
+        <KpiCard label="Previsto do mês" value={previstoRecorte.mes} />
         <KpiCard
           label="Executado do mês" value={resumo.executadoMesPct}
           foot={`${gapExecutado >= 0 ? '▼' : '▲'} ${formatNum(Math.abs(gapExecutado), 2)} pp vs previsto`}
           footColor={gapExecutado >= 0 ? 'var(--danger)' : 'var(--success)'}
         />
-        <KpiCard label="Previsto acumulado" value={previstoAcumuladoExibido} barColor="var(--brand)" />
+        <KpiCard label="Previsto acumulado" value={previstoRecorte.acumulado} barColor="var(--brand)" />
         <KpiCard label="Executado acumulado" value={resumo.executadoAcumulado} barColor="var(--success)" />
       </div>
 
@@ -2304,6 +2658,12 @@ export default function MedicaoMensal({
               {pavimentos.map(p => <option key={p} value={p}>{p}</option>)}
             </select>
           </label>
+          {podeOrdenarPavimentos && (
+            <button type="button" className="btn btn-ghost" title="Definir a ordem em que os pavimentos aparecem no filtro"
+              onClick={() => setOrdemPavAberto(true)}>
+              <Icon name="move" size={14} />Ordenar
+            </button>
+          )}
           {/* Estrutura de tópicos por nível — mesmo menu da Lista e do Gantt, mas mostra o
               nível aplicado (nivelEstrutura) em vez de sempre voltar a "Escolher…": sem
               isso não havia confirmação nenhuma de que a escolha tinha feito efeito. Some
@@ -2433,6 +2793,22 @@ export default function MedicaoMensal({
           </div>
         )}
 
+        {/* Medição aberta com o previsto congelado diferente do cronograma de hoje. Continua fixo
+            até alguém clicar (o previsto não pode "perseguir" o executado sozinho). */}
+        {previstoDesatualizado && (
+          <div style={{ padding: '8px 16px', borderBottom: '1px solid var(--border)', flexShrink: 0, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <span className="badge warning">
+              <Icon name="alert-triangle" size={12} />
+              {textoPrevistoDesatualizado(previstoDesatualizado)}
+            </span>
+            {!readOnly && (
+              <button type="button" className="btn btn-ghost" style={{ padding: '4px 10px', fontSize: 12.5 }} disabled={salvando} onClick={() => setMostrarConfirmPrevisto(true)}>
+                <Icon name="refresh-cw" size={13} />{salvando ? 'Atualizando…' : 'Atualizar previsto'}
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Só pra medição fechada/aprovada — rascunho lê o cronograma ao vivo, nunca
             defasa dele mesmo. Mesmo lugar/estilo do aviso de "fora do mês" acima, sempre
             visível (não é preciso abrir "Aprovar" pra notar). O clique em "Aprovar" com
@@ -2454,7 +2830,7 @@ export default function MedicaoMensal({
 
         {/* flex:1 + minHeight:0 dá a rolagem por dentro do card; sem o minHeight o
             flex item não encolhe e o scroll vaza para a página. */}
-        <div style={{ overflow: 'auto', flex: 1, minHeight: 0 }}>
+        <div ref={rolagemRef} style={{ overflow: 'auto', flex: 1, minHeight: 0 }}>
           {/* tbl-lista: cabeçalho azul e altura de linha fina, os mesmos da Lista. */}
           <table className="tbl tbl-lista tbl-medicao" style={{ minWidth: 1240, '--lista-row-h': '24px' }}>
             <colgroup>
@@ -2567,7 +2943,13 @@ export default function MedicaoMensal({
                 // Fora do mês não faz parte do previsto: peso zero (soma só ao realizado).
                 const peso = (l.foraDoMes || !valorTotalBase) ? 0 : (l.valor / valorTotalBase) * 100;
                 return (
+                  // Duplo clique na tarefa abre a Lista com ela selecionada e no meio da tela. Só no resto
+                  // da linha: campo do % medido, check, observação e remover ficam de fora (ver
+                  // ehDuploCliqueNaLinha). Só tarefas: linha de grupo usa o clique para recolher/expandir.
                   <tr key={l.id}
+                    onDoubleClick={onAbrirNaLista
+                      ? (ev) => { if (ehDuploCliqueNaLinha({ alvo: ev.target, linha: ev.currentTarget })) onAbrirNaLista(l.id); }
+                      : undefined}
                     style={l.foraDoMes ? { background: 'var(--warning-bg)' } : undefined}>
                     <td className="num">{numeroServico(l)}</td>
                     <td>
@@ -2650,7 +3032,9 @@ export default function MedicaoMensal({
                         <span className="pct">{fmtPct100(l.percExecutado)}</span>
                       </div>
                     </td>
-                    <td className="center">
+                    {/* Célula inteira fora do duplo clique: ao editar o %, clicar rápido no "%" ou na folga
+                        ao lado do campo não pode trocar de aba. */}
+                    <td className="center" data-sem-duplo-clique>
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
                         <InputPercMedido
                           className="input medicao-input-medido"
@@ -2811,8 +3195,10 @@ export default function MedicaoMensal({
             <select className="input" value={pavimento} onChange={e => escolherPavimento(e.target.value)}>
               {pavimentos.map(p => <option key={p} value={p}>{p === 'Todos' ? 'Pavimento: Todos' : p}</option>)}
             </select>
+            {/* Sem o botão de ordenar pavimentos aqui: a ordem é definida no computador (arrastar
+                linhas não combina com tela de obra); o celular só usa a ordem já salva no filtro. */}
             <select className="input" value={mesRefKey} onChange={e => setMesRefKey(e.target.value)}>
-              {months.map(m => {
+              {mesesNoSeletor.map(m => {
                 const st = statusPorMes[m.key];
                 const sufixo = st === 'aprovada' ? ' · aprovada' : st === 'fechada' ? ' · fechada' : st === 'rascunho' ? ' · aberta' : '';
                 return <option key={m.key} value={m.key}>{mesLabel(m.key)}{sufixo}</option>;
@@ -2831,6 +3217,11 @@ export default function MedicaoMensal({
                 <option key={n} value={n}>Nível {n}</option>
               ))}
             </select>
+            {/* Anotações fica logo abaixo de Estrutura (pedido do usuário); o ícone fica vermelho quando já há texto. */}
+            <button type="button" className="btn btn-ghost btn-sm" style={{ alignSelf: 'flex-start' }} onClick={abrirAnotacao}
+              disabled={!registro || (anotacaoSoLeitura && !anotacaoAtual)}>
+              <Icon name="message-square" size={14} className={anotacaoAtual ? 'mm-nota-flag' : ''} />Anotações da medição
+            </button>
           </div>
 
           {qtdForaDoMes > 0 && (
@@ -2838,6 +3229,9 @@ export default function MedicaoMensal({
               {qtdForaDoMes} {qtdForaDoMes === 1 ? 'item fora do mês' : 'itens fora do mês'}
             </span>
           )}
+
+          {/* Sem o aviso de previsto desatualizado nem o "Atualizar previsto" no celular: o previsto é
+              atualizado no computador (ver o mesmo aviso na versão desktop). */}
 
           {defasagem.length > 0 && (
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -2992,14 +3386,15 @@ export default function MedicaoMensal({
           )}
         </div>
 
-        {/* Faixa azul no rodapé com os mesmos 4 números do site (previstoMesPct, resumo.*,
-            previstoAcumuladoExibido), nas mesmas variáveis — mobile e site não divergem. */}
+        {/* Faixa azul no rodapé com os mesmos 4 números do site (previstoRecorte, resumo.*), nas
+            mesmas variáveis — mobile e site não divergem. Com pavimento/busca escolhidos, previsto e
+            executado são do mesmo recorte. */}
         {linhas.length > 0 && (
           <div className="mm-mobile-total">
             <div className="mm-mobile-total-grid">
               <div className="mm-mobile-total-item">
                 <span className="rot">Previsto do mês</span>
-                <span className="val">{fmtPct100(previstoMesPct)}</span>
+                <span className="val">{fmtPct100(previstoRecorte.mes)}</span>
               </div>
               <div className="mm-mobile-total-item">
                 <span className="rot">Executado do mês</span>
@@ -3007,7 +3402,7 @@ export default function MedicaoMensal({
               </div>
               <div className="mm-mobile-total-item">
                 <span className="rot">Previsto acumulado</span>
-                <span className="val">{fmtPct100(previstoAcumuladoExibido)}</span>
+                <span className="val">{fmtPct100(previstoRecorte.acumulado)}</span>
               </div>
               <div className="mm-mobile-total-item">
                 <span className="rot">Executado acumulado</span>
@@ -3026,6 +3421,58 @@ export default function MedicaoMensal({
           {registro?.updated_at ? ` · atualizado em ${new Date(registro.updated_at).toLocaleString('pt-BR')}` : ''}
         </div>
       </div>
+      )}
+
+      {anotacaoAberta && (
+        <Modal
+          title="Anotações da medição"
+          subtitle={`${obraNome} · ${mesLabel(mesRefKey)}`}
+          onClose={() => setAnotacaoAberta(false)}
+          overlay={false}
+          draggable
+          resizable
+          fillBody
+          footer={
+            <>
+              <div className="spacer" />
+              <button className="btn btn-ghost" onClick={() => setAnotacaoAberta(false)}>{anotacaoSoLeitura ? 'Fechar' : 'Cancelar'}</button>
+              {!anotacaoSoLeitura && (
+                <button className="btn btn-dark" disabled={salvandoAnotacao || anotacaoPassouLimite} onClick={salvarAnotacao}>
+                  {salvandoAnotacao ? 'Salvando…' : 'Salvar'}
+                </button>
+              )}
+            </>
+          }
+        >
+          {/* Editor com negrito e cor (EditorAnotacao). Em tela cheia o campo cresce até o rodapé (fillBody). */}
+          <EditorAnotacao
+            valor={anotacaoDraft}
+            onChange={setAnotacaoDraft}
+            somenteLeitura={anotacaoSoLeitura}
+            desabilitado={salvandoAnotacao}
+            autoFocus
+            placeholder="Ex.: pendências gerais, combinado com o cliente, motivo de uma diferença no previsto…"
+            rotulo="Anotações da medição"
+          />
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, marginTop: 4, fontSize: 11.5, color: 'var(--text-muted)', flexShrink: 0 }}>
+            <span>
+              {anotacaoSoLeitura
+                ? (readOnly ? 'Você não tem permissão para editar esta medição.' : 'Medição fechada: para editar, reabra a medição.')
+                : 'Vale para a medição inteira deste mês. A observação de cada tarefa continua na linha dela.'}
+            </span>
+            <span style={{ flexShrink: 0, color: anotacaoPassouLimite ? 'var(--danger)' : undefined, fontWeight: anotacaoPassouLimite ? 600 : undefined }}>
+              {anotacaoCaracteres}/{LIMITE_ANOTACAO}
+            </span>
+          </div>
+        </Modal>
+      )}
+
+      {ordemPavAberto && (
+        <OrdemPavimentosModal
+          pavimentos={pavimentosParaOrdenar}
+          onSalvar={onSalvarOrdemPavimentos}
+          onClose={() => setOrdemPavAberto(false)}
+        />
       )}
 
       {mostrarConfirmFechar && (
@@ -3073,6 +3520,16 @@ export default function MedicaoMensal({
           salvando={salvando}
           onClose={() => setMostrarConfirmDesaprovar(false)}
           onConfirmar={confirmarDesaprovacao}
+        />
+      )}
+
+      {mostrarConfirmPrevisto && linhasPrevisto.length > 0 && (
+        <ModalAtualizarPrevisto
+          mesRefKey={mesRefKey}
+          linhas={linhasPrevisto}
+          salvando={salvando}
+          onClose={() => setMostrarConfirmPrevisto(false)}
+          onConfirmar={confirmarAtualizarPrevisto}
         />
       )}
 

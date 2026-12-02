@@ -14,13 +14,15 @@ import { mesclarObra } from './modules/obras/obraPatchPure';
 import { logger, setContext, clearContext } from './services/logger';
 import { friendlyError } from './utils/friendlyError';
 import { isNetworkError, connectivity, useRetryOnReconnect } from './utils/connectivity';
-import { decidirFonteDeSessao, avisoAoSair } from './utils/authGatePure';
+import { decidirFonteDeSessao, avisoAoSair, acessoSemGrupo } from './utils/authGatePure';
 import { OfflineFallback } from './components/OfflineFallback';
 import { offlineCache } from './services/offlineCache';
 import { offlineQueue } from './services/offlineQueue';
 import { pavimentosFotosService } from './services/pavimentosFotos.service';
 import { useIsMobile, useIsTouchDevice, ehSiteDeComputadorNoToque, lerAmbienteDeTela } from './utils/useIsMobile';
 import { MobileGate } from './modules/mobile/MobileGate';
+import { MobileFullHeader, MobileFullNav, LegadoMobile, TelaMobile, lerChaveMobileFull } from './modules/mobile/full/MobileFullChrome';
+import { modoMobileCompleto as calcularModoMobileCompleto, telaDeRetornoDoFoco, telaJaAdaptada } from './modules/mobile/full/mobileFullPure';
 // Telas pesadas carregadas sob demanda (code-splitting) — reduz o bundle inicial.
 // Renderizadas dentro de <Suspense> no corpo do App.
 const Dashboard                 = React.lazy(() => import('./modules/dashboard/Dashboard').then(m => ({ default: m.Dashboard })));
@@ -34,6 +36,8 @@ const AuditoriaScreen           = React.lazy(() => import('./modules/admin/Audit
 const FisicoFinanceiroList      = React.lazy(() => import('./modules/fisicoFinanceiro/FisicoFinanceiroList').then(m => ({ default: m.FisicoFinanceiroList })));
 const FisicoFinanceiroDetail    = React.lazy(() => import('./modules/fisicoFinanceiro/FisicoFinanceiroDetail').then(m => ({ default: m.FisicoFinanceiroDetail })));
 const MaoDeObraEfetivo          = React.lazy(() => import('./modules/maoDeObra/efetivo/MaoDeObraEfetivo').then(m => ({ default: m.MaoDeObraEfetivo })));
+// Variantes da casca mobile do Sistema Completo (só carregadas quando usadas)
+const DashboardMobile           = React.lazy(() => import('./modules/mobile/full/dashboard/DashboardMobile').then(m => ({ default: m.DashboardMobile })));
 import { useTweaks, TweaksPanel, TweakSection, TweakRadio, TweakSelect, TweakColor, TweakButton } from './components/TweaksPanel';
 
 // Um módulo (React.lazy) que já estava carregado na aba e o site foi atualizado (novo
@@ -173,6 +177,9 @@ const AppInner = () => {
   // segundos, com o botão do SSO que tiraria a pessoa do app.
   const [sessaoVerificada, setSessaoVerificada] = React.useState(false);
   const [acessoNegado, setAcessoNegado] = React.useState(false); // sessão válida, mas e-mail não autorizado
+  // Por que o acesso foi negado: 'sem-perfil' (e-mail sem cadastro ativo) ou 'sem-grupo'
+  // (cadastro ok, mas o login não traz o grupo do Entra e o banco devolveria tudo vazio).
+  const [motivoNegado, setMotivoNegado] = React.useState('sem-perfil');
   const [user,   setUser]             = React.useState(null);
   const [userProfile, setUserProfile] = React.useState(null);
   const [view, setView] = React.useState(() => {
@@ -225,8 +232,14 @@ const AppInner = () => {
   const [mobileGateBypassed, setMobileGateBypassed] = React.useState(() => {
     try { return sessionStorage.getItem('mobile_gate_ok') === '1'; } catch { return false; }
   });
+  // Chave de teste da casca mobile do Sistema Completo (?mobile=novo liga, ?mobile=antigo desliga).
+  // Desligada, o app se comporta exatamente como antes. Ver modules/mobile/full.
+  const [mobileFullChave] = React.useState(lerChaveMobileFull);
   // Deep links "de uma vez só" para dentro dos módulos — ver handleOpenCronograma/handleOpenObra abaixo.
   const [cronogramaInitialTab, setCronogramaInitialTab] = React.useState(null);
+  // Alvo do atalho "Distribuir pesos" do menu da Lista: { obraId, etapaId }. Vale para uma navegação só: o
+  // Orçamento × Cronograma o consome (abre o modal) ou o App descarta ao sair do Cronograma.
+  const [alvoPesos, setAlvoPesos] = React.useState(null);
   const [selectedObraInitialTab, setSelectedObraInitialTab] = React.useState('cronograma');
   // Visão do card de cronograma dentro da obra (Gantt/Lista). Junto com a aba acima é guardada em
   // sessionStorage, para o "Atualizar" do aviso de versão nova (que recarrega a página) voltar para
@@ -422,6 +435,14 @@ const AppInner = () => {
     return { perfil: data ?? null, doCache: false, confirmado: !error || error.code === 'PGRST116' };
   };
 
+  // O login traz o grupo do Entra que o banco exige? (ver acessoSemGrupo em utils/authGatePure.js).
+  // Nunca rejeita e não espera mais de 8s: resposta que não veio vira "não sei", que não
+  // bloqueia ninguém. Roda junto com o perfil em aplicarSessao, então não atrasa o login.
+  const consultarGrupo = () => Promise.race([
+    Promise.resolve(authService.consultarAcessoAoGrupo()).catch((error) => ({ data: null, error })),
+    new Promise((r) => setTimeout(() => r({ data: null, error: { message: 'sem resposta do servidor' } }), 8000)),
+  ]);
+
   // Portão de acesso app-wide: só entra quem tem perfil cadastrado e ativo.
   // Centraliza a regra para valer tanto no restore de sessão quanto no login SSO.
   // O grupo de acesso do Azure AD (G-SOTER-<App>) é validado fora deste app: gate no
@@ -438,6 +459,7 @@ const AppInner = () => {
     if (!session?.user) {
       setAuthed(false);
       setAcessoNegado(false);
+      setMotivoNegado('sem-perfil');
       setUser(null);
       setUserProfile(null);
       clearContext(); // some o userId dos logs após logout
@@ -457,16 +479,24 @@ const AppInner = () => {
     setUser(session.user);
     setContext({ userId: session.user.id, userEmail: session.user.email }); // enriquece os logs
 
-    const { perfil, doCache, confirmado } = await loadUserProfile(session.user.email);
+    const [{ perfil, doCache, confirmado }, resGrupo] = await Promise.all([
+      loadUserProfile(session.user.email),
+      consultarGrupo(),
+    ]);
     if (gen !== sessaoGenRef.current || deslogamentoDeliberadoRef.current) return;
     const autorizado = !!perfil && perfil.status === 'ativo';
+    // Cadastro ativo, mas o login não traz o grupo: o banco devolveria tudo vazio (até para
+    // admin). Em vez de deixar entrar numa casca vazia, mostra a tela explicando. Perfil
+    // vindo do cache (sem rede) nunca entra aqui: não houve resposta do servidor.
+    const semGrupo = autorizado && !doCache && acessoSemGrupo(resGrupo);
     // Antes do setAuthed: as telas que montam a seguir já leem/gravam o cache deste usuário.
     offlineCache.definirUsuario(autorizado ? session.user.id : null);
     // Sessão real (mesmo com o perfil vindo do cache): a fila pode enviar o que ficou guardado.
     offlineQueue.definirSessao(autorizado ? { userId: session.user.id, real: true } : {});
     setUserProfile(perfil);
-    setAuthed(autorizado);
-    setAcessoNegado(!autorizado); // mantém a sessão para exibir o e-mail na tela de bloqueio
+    setAuthed(autorizado && !semGrupo);
+    setAcessoNegado(!autorizado || semGrupo); // mantém a sessão para exibir o e-mail na tela de bloqueio
+    setMotivoNegado(semGrupo ? 'sem-grupo' : 'sem-perfil');
     setSessaoVerificada(true);
     // Perfil do cache (sem rede): não renova o salvoEm — o teto de 30 dias continua
     // contando — e não adianta chamar o servidor.
@@ -475,7 +505,9 @@ const AppInner = () => {
       // Login confirmado pelo servidor: o que outra pessoa deixou neste aparelho sai.
       offlineCache.limparOutrosUsuarios(session.user.id);
       offlineQueue.limparVencidosDeOutros(session.user.id).catch(() => {});
-      salvarAuthCache({ userId: session.user.id, email: session.user.email, perfil });
+      // Sem o grupo não grava o snapshot de "autorizado": ele deixaria entrar offline numa
+      // casca sem dado nenhum. Nada do aparelho é apagado (pode ser claim passageiro).
+      if (!semGrupo) salvarAuthCache({ userId: session.user.id, email: session.user.email, perfil });
       // Fire-and-forget: RLS não deixa o usuário comum dar UPDATE direto na própria
       // linha, por isso passa por função SECURITY DEFINER estreita (só grava esta coluna).
       supabase.rpc('registrar_ultimo_acesso').then(({ error }) => {
@@ -504,6 +536,7 @@ const AppInner = () => {
     setUserProfile(cache.perfil);
     setAuthed(true);
     setAcessoNegado(false);
+    setMotivoNegado('sem-perfil');
     setSessaoVerificada(true);
   };
 
@@ -738,6 +771,16 @@ const AppInner = () => {
     try { sessionStorage.setItem('nav_obra_mo', id); } catch { /* ignore */ }
   }, []);
 
+  // Lista (botão direito) > "Distribuir pesos": troca para a aba Orç. × Cronograma já com a obra e a tarefa
+  // escolhidas. A view continua sendo 'cronograma', só a aba muda, então a obra guardada para o F5 não se perde.
+  const handleAbrirDistribuicao = (alvo) => {
+    setAlvoPesos(alvo);
+    setCronogramaTab('orc-x-cron');
+  };
+  // Se a pessoa sair do Cronograma antes de o alvo ser usado (ex.: o chunk ainda carregava), não deixa o pedido
+  // velho abrir um modal numa visita futura.
+  React.useEffect(() => { if (view !== 'cronograma') setAlvoPesos(null); }, [view]);
+
   const handleOpenCronograma = (obraId, tab) => {
     setCronogramaObraId(obraId);
     // "Ir para Cronograma" sempre quer dizer o Gantt/Lista — só o Mobile Gate passa
@@ -752,13 +795,58 @@ const AppInner = () => {
   // efeito seguinte ao clique apagava o valor antes do componente nascer com ele, e a
   // Medição sempre caía no Gantt. Zerando só na saída, o deep link sobrevive ao carregamento
   // do chunk e uma futura navegação comum pela Sidebar ainda não reabre na sub-aba antiga.
+  // Vale o mesmo para a obra: o deep link e a obra guardada na sessão (que serve ao F5) são zerados ao sair,
+  // para entrar de novo pela Sidebar abrir o Cronograma sem obra selecionada. O reload não passa por aqui
+  // (o ref nasce com a tela atual), então F5 dentro do Cronograma continua na mesma obra.
   const cronogramaViewAnteriorRef = React.useRef(view);
   React.useEffect(() => {
     if (cronogramaViewAnteriorRef.current === 'cronograma' && view !== 'cronograma') {
       setCronogramaInitialTab(null);
+      setCronogramaObraId(null);
+      try { sessionStorage.removeItem('cronograma_obra'); } catch { /* ignore */ }
     }
     cronogramaViewAnteriorRef.current = view;
   }, [view]);
+
+  // Casca mobile do Sistema Completo: duas ações da gaveta "Mais".
+  // 1) Voltar ao início simplificado (MobileGate): até hoje a única saída era sair da conta.
+  const voltarAoInicioSimplificado = () => {
+    try { sessionStorage.removeItem('mobile_gate_ok'); } catch { /* ignore */ }
+    setMobileGateBypassed(false);
+  };
+  // 2) Medição e Fotos abrem o modo foco que já existe (mesmos handlers do MobileGate, nada novo nele).
+  // O atalho navega por baixo (Cronograma/Obra); ao sair do foco volta à tela em que a pessoa estava, senão
+  // ela cairia no Cronograma ou na Obra que o atalho abriu. Só vale para foco aberto pela gaveta: pelo
+  // MobileGate a ref fica vazia e o comportamento segue o de sempre.
+  const telaAntesDoFocoRef = React.useRef(null);
+  const abrirFocoNoCelular = (destino, obra) => {
+    telaAntesDoFocoRef.current = view;
+    if (destino === 'medicao') {
+      try { sessionStorage.setItem('mobile_focus_obra_id', obra.id); } catch { /* ignore */ }
+      handleOpenCronograma(obra.id, 'medicao');
+      setMobileFocus('medicao');
+    } else {
+      handleOpenObra(obra, 'fotos');
+      setMobileFocus('fotos');
+    }
+  };
+  // Fotos pela própria Obra detalhe: ao sair do foco volta para ESTA obra (e não para a lista de Obras, que é a
+  // volta de quem abriu o atalho pela gaveta de outra tela).
+  const obraAoVoltarDoFocoRef = React.useRef(null);
+  const abrirFotosDaObraAberta = (obra) => {
+    obraAoVoltarDoFocoRef.current = obra;
+    abrirFocoNoCelular('fotos', obra);
+  };
+  React.useEffect(() => {
+    if (mobileFocus || !telaAntesDoFocoRef.current) return;
+    const volta = telaDeRetornoDoFoco(telaAntesDoFocoRef.current);
+    telaAntesDoFocoRef.current = null;
+    const obraDeVolta = obraAoVoltarDoFocoRef.current;
+    obraAoVoltarDoFocoRef.current = null;
+    setCronogramaInitialTab(null);
+    if (obraDeVolta) handleOpenObra(obraDeVolta);
+    else handleNavigate(volta);
+  }, [mobileFocus]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const screenLabels = {
     'dashboard':  '01 Dashboard',
@@ -819,6 +907,11 @@ const AppInner = () => {
   // que é onde o modo offline vale; pela largura sozinha um tablet de 10" cairia no
   // sistema completo.
   const showMobileGate = (isMobile || isTouch) && !mobileGateBypassed && !mobileFocus;
+  // Sistema Completo no celular com a casca própria (barra inferior no lugar da Sidebar). Falso no desktop,
+  // no tablet em retrato, no MobileGate, no modo foco e com a chave de teste desligada.
+  const modoMobileCompleto = calcularModoMobileCompleto({
+    chaveAtiva: mobileFullChave, isMobile, gateLiberado: mobileGateBypassed, mobileFocus,
+  });
 
   return (
     <>
@@ -844,7 +937,7 @@ const AppInner = () => {
         )
       )}
       {acessoNegado && (
-        <AcessoNaoAutorizado email={user?.email} onSair={handleLogout} />
+        <AcessoNaoAutorizado email={user?.email} motivo={motivoNegado} onSair={handleLogout} />
       )}
       {authed && !acessoNegado && showMobileGate && (
         <ErrorBoundary>
@@ -911,6 +1004,22 @@ const AppInner = () => {
       )}
       {authed && !acessoNegado && !showMobileGate && !mobileFocus && (
     <div className={'app' + (sidebarPinned ? ' sidebar-pinned' : '')} data-screen-label={screenLabels[view] || view}>
+      {modoMobileCompleto ? (
+        <MobileFullNav
+          view={view}
+          cronogramaTab={cronogramaTab}
+          adminTab={adminTab}
+          user={user}
+          userProfile={userProfile}
+          obras={obrasVisiveis}
+          onNavigate={handleNavigate}
+          onCronogramaTabChange={setCronogramaTab}
+          onAdminTabChange={setAdminTab}
+          onAbrirFoco={abrirFocoNoCelular}
+          onVoltarInicio={voltarAoInicioSimplificado}
+          onLogout={pedirSair}
+        />
+      ) : (
       <Sidebar
         currentView={view === 'obra-detail' ? 'obras' : view === 'fisico-financeiro-detail' ? 'fisico-financeiro' : view}
         onNavigate={handleNavigate}
@@ -924,10 +1033,15 @@ const AppInner = () => {
         pinned={sidebarPinned}
         onPinChange={setSidebarPinned}
       />
+      )}
       <div className="main">
+        {modoMobileCompleto ? (
+          <MobileFullHeader breadcrumb={buildBreadcrumb()} />
+        ) : (
         <Topbar
           breadcrumb={buildBreadcrumb()}
         />
+        )}
         <div className="content">
           <ErrorBoundary key={view}>
           {!obrasLoaded ? (
@@ -939,18 +1053,20 @@ const AppInner = () => {
             <AcessoNegado onVoltar={() => handleNavigate(primeiraViewLiberada)} />
           ) : (
           <React.Suspense fallback={<div className="content-loading"><span className="spinner" /></div>}>
-          <>
+          <LegadoMobile ativo={modoMobileCompleto && !telaJaAdaptada(view)}>
           {view === 'dashboard' && (
             // Sem a lista de obras (sem rede) o Dashboard diria "Nenhuma obra liberada
             // para o seu usuário", que é falso — mostra o aviso de conexão no lugar.
             obrasOffline && !obrasVisiveis.length
               ? <OfflineFallback onRetry={() => setObrasRetryTick((t) => t + 1)} />
-              : <Dashboard obras={obrasVisiveis} onOpenObra={handleOpenObra} />
+              : (modoMobileCompleto
+                  ? <TelaMobile ativo nome="dashboard"><DashboardMobile obras={obrasVisiveis} /></TelaMobile>
+                  : <Dashboard obras={obrasVisiveis} onOpenObra={handleOpenObra} />)
           )}
           {view === 'obras' && (
             obrasOffline
               ? <OfflineFallback onRetry={() => setObrasRetryTick((t) => t + 1)} />
-              : <ObrasList onOpenObra={handleOpenObra} obras={obrasVisiveis} onObraCreate={handleObraCreate} onObraUpdate={handleObraUpdate} onObraDelete={handleObraDelete} userProfile={userProfile} />
+              : <TelaMobile ativo={modoMobileCompleto} nome="obras"><ObrasList onOpenObra={handleOpenObra} obras={obrasVisiveis} onObraCreate={handleObraCreate} onObraUpdate={handleObraUpdate} onObraDelete={handleObraDelete} userProfile={userProfile} /></TelaMobile>
           )}
           {view === 'obra-detail' && (
             <ObraDetail
@@ -964,25 +1080,30 @@ const AppInner = () => {
               initialCronoView={selectedObraInitialCronoView}
               onTabChange={(t) => { try { sessionStorage.setItem('nav_obra_tab', t); } catch { /* ignore */ } }}
               onCronoViewChange={(v) => { try { sessionStorage.setItem('nav_obra_crono_view', v); } catch { /* ignore */ } }}
+              layoutMobileCompleto={modoMobileCompleto}
+              onAbrirFotosMobile={abrirFotosDaObraAberta}
             />
           )}
           {view === 'orcamentos' && (
-            <OrcamentosScreen
-              onNovoOrcamento={() => setModal('novo-orcamento')}
-              obras={obrasVisiveis}
-              refreshKey={refreshOrcamentos}
-              user={user}
-              userProfile={userProfile}
-            />
+            <TelaMobile ativo={modoMobileCompleto} nome="orcamentos">
+              <OrcamentosScreen
+                onNovoOrcamento={() => setModal('novo-orcamento')}
+                obras={obrasVisiveis}
+                refreshKey={refreshOrcamentos}
+                user={user}
+                userProfile={userProfile}
+                layoutMobileCompleto={modoMobileCompleto}
+              />
+            </TelaMobile>
           )}
           {view === 'cronograma' && (
             <>
-              {cronogramaTab === 'gantt'      && <CronogramaFull initialObraId={cronogramaObraId} obras={obrasVisiveis} userProfile={userProfile} initialTab={cronogramaInitialTab} />}
-              {cronogramaTab === 'orc-x-cron' && moduloLiberado(userProfile, 'orc-x-cron') && <OrcamentoCronogramaScreen obras={obrasVisiveis} user={user} userProfile={userProfile} />}
+              {cronogramaTab === 'gantt'      && <CronogramaFull initialObraId={cronogramaObraId} obras={obrasVisiveis} userProfile={userProfile} initialTab={cronogramaInitialTab} layoutMobileCompleto={modoMobileCompleto} onAbrirMedicaoMobile={(obraId) => abrirFocoNoCelular('medicao', { id: obraId })} onAbrirDistribuicao={moduloLiberado(userProfile, 'orc-x-cron') ? handleAbrirDistribuicao : undefined} />}
+              {cronogramaTab === 'orc-x-cron' && moduloLiberado(userProfile, 'orc-x-cron') && <OrcamentoCronogramaScreen obras={obrasVisiveis} user={user} userProfile={userProfile} layoutMobileCompleto={modoMobileCompleto} alvoInicial={alvoPesos} onAlvoConsumido={() => setAlvoPesos(null)} />}
             </>
           )}
           {view === 'fisico-financeiro' && (
-            <FisicoFinanceiroList onOpenObra={handleOpenObraFF} obras={obrasVisiveis} />
+            <TelaMobile ativo={modoMobileCompleto} nome="fisico-financeiro"><FisicoFinanceiroList onOpenObra={handleOpenObraFF} obras={obrasVisiveis} /></TelaMobile>
           )}
           {view === 'fisico-financeiro-detail' && (
             <FisicoFinanceiroDetail
@@ -997,6 +1118,7 @@ const AppInner = () => {
               obraId={moObraId}
               onTrocarObra={handleTrocarObraMO}
               userProfile={userProfile}
+              layoutMobileCompleto={modoMobileCompleto}
             />
           )}
           {/* 🔒 SEGURANÇA [VULN-3]: telas admin bloqueadas para não-admin no frontend */}
@@ -1018,7 +1140,7 @@ const AppInner = () => {
            view !== 'fisico-financeiro' && view !== 'fisico-financeiro-detail' && view !== 'mao-de-obra' && (
             <PlaceholderModule view={view} onOpenObra={handleOpenObra} />
           )}
-          </>
+          </LegadoMobile>
           </React.Suspense>
           )}
           </ErrorBoundary>

@@ -5,8 +5,10 @@ import React from "react";
 import { Modal, useToast } from "../../components/Modals";
 import { Icon } from "../../components/Icons";
 import { isoToBR, todayOffset, dateToOffset, offsetToISO, taskEndDisplay, projectStartOffset } from "./cronogramaDateUtils";
-import { nextEtapaId, nextDisplayId, emptyCustomCols, recomputeHierarchy, updateParentBounds, autoScheduleFromDeps, collectDescendantIds, parearEmSequencia, aplicarVinculosEmLote, tarefasLivresForaDoInicio, mesAtualOuUltimo, mesesComReprogramacao, fmtBRL } from "./scheduleEngine";
+import { nextEtapaId, nextDisplayId, emptyCustomCols, recomputeHierarchy, updateParentBounds, autoScheduleFromDeps, collectDescendantIds, parearEmSequencia, agruparPorPai, aplicarVinculosEmLote, resumoDeCiclos, tarefasLivresForaDoInicio, mesAtualOuUltimo, mesesComReprogramacao, fmtBRL } from "./scheduleEngine";
 import { medicaoMensalService } from "./medicaoMensal.service";
+import { moverSelecionados, moverSelecionadosPara, moverSelecionadosExtremo, intervaloNaLista } from "../../utils/pavimentos";
+import { passoDeRolagem } from "./listaAutoScroll";
 import { itemValor } from "../financeiro/vinculoService";
 import { destinoSugerido, etapasSemExcluidas, idsExcluidos, opcoesDeDestino, podeConfirmar, vinculosAfetados } from "./exclusaoTarefasPure";
 
@@ -357,7 +359,9 @@ export const RowHeightModal = ({ value, min, max, onApply, onReset, onClose, cou
 };
 
 // ─── PavimentosModal ─────────────────────────────────────────────────────────
-export const PavimentosModal = ({ etapas, rowNumberMap = {}, customCols, onCommit, onClose, pavimentosSalvos = [], onPavimentosCriados, onPavimentoExcluir, isAdmin = false }) => {
+// `onSalvarOrdemPavimentos(nomes)`: grava a ordem dos pavimentos na obra e devolve true quando gravou
+// (avisos de erro e de sucesso ficam com quem chama). Sem ela o botão "Salvar ordem" do Passo 2 não aparece.
+export const PavimentosModal = ({ etapas, rowNumberMap = {}, customCols, onCommit, onClose, pavimentosSalvos = [], onPavimentosCriados, onPavimentoExcluir, onSalvarOrdemPavimentos, isAdmin = false }) => {
   const toast = useToast();
   const [step,          setStep]          = React.useState(1);
   // Pré-preenche com os pavimentos já cadastrados nesta obra (não precisa redigitar a cada vez).
@@ -370,25 +374,26 @@ export const PavimentosModal = ({ etapas, rowNumberMap = {}, customCols, onCommi
   const [pavimentosCollapsed, setPavimentosCollapsed] = React.useState(false);
   const floorInputRefs = React.useRef([]);
   const prevFloorsLenRef = React.useRef(floors.length);
-  // Arrastar pra reordenar os chips do Passo 2 — só nesta inserção: reordena o mesmo
-  // `floors` do Passo 1 (que já dita a ordem de criação em handleConfirm), então não
-  // precisa de estado de ordem separado nem persiste em lugar nenhum. Ao reabrir o modal,
-  // `floors` reinicializa a partir de `pavimentosSalvos` (ordem de cadastro) de novo.
+  // Ordem dos chips do Passo 2: um rascunho, separado de `floors` (a lista do Passo 1) de propósito.
+  // Arrastar um chip só mexe aqui, então o Passo 1 só muda quando a pessoa clica em "Salvar ordem"
+  // (que também grava na obra). A criação das subtarefas segue a ordem destes chips (ver handleConfirm).
+  // Nasce no "Próximo", a partir do Passo 1.
+  const [ordemChips, setOrdemChips] = React.useState([]);
+  const [salvandoOrdem, setSalvandoOrdem] = React.useState(false);
+  const salvandoOrdemRef = React.useRef(false);
+  // Arrastar um chip: `dragFloorRef` guarda quem está sendo arrastado (os eventos não podem depender de
+  // state, que só vale no render seguinte); `arrastandoChip` e `alvoChip` são só o visual: o chip pegado
+  // esmaecido e uma linha no lado do alvo em que ele vai cair. Só move ao soltar, para os chips não
+  // pularem debaixo do mouse e dar para ver o destino antes (mesmo padrão do OrdemPavimentosModal).
   const dragFloorRef = React.useRef(null);
-  const [dragOverFloor, setDragOverFloor] = React.useState(null);
-
-  const reorderFloors = (fromNome, toNome) => {
-    if (fromNome === toNome) return;
-    setFloors(fl => {
-      const next = [...fl];
-      const fi = next.indexOf(fromNome);
-      if (fi < 0) return fl;
-      next.splice(fi, 1);
-      const ti = next.indexOf(toNome);
-      if (ti < 0) return fl;
-      next.splice(ti, 0, fromNome);
-      return next;
-    });
+  const [arrastandoChip, setArrastandoChip] = React.useState(null);
+  const [alvoChip, setAlvoChip] = React.useState(null); // { nome, depois }
+  const terminarArrasteChip = () => { dragFloorRef.current = null; setArrastandoChip(null); setAlvoChip(null); };
+  const soltarChipEm = (nomeAlvo, depois) => {
+    const pegado = dragFloorRef.current;
+    terminarArrasteChip();
+    if (pegado == null) return;
+    setOrdemChips(atual => moverSelecionadosPara(atual, new Set([pegado]), nomeAlvo, depois));
   };
 
   const normBusca = (s) => String(s ?? '').trim().toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
@@ -406,6 +411,26 @@ export const PavimentosModal = ({ etapas, rowNumberMap = {}, customCols, onCommi
   }, [floors.length]);
 
   const validFloors = floors.filter(f => f.trim());
+  // A ordem dos chips (Passo 2) difere da lista do Passo 1: há uma ordem nova ainda não salva.
+  const ordemMudou = ordemChips.length === validFloors.length && ordemChips.some((n, i) => n !== validFloors[i]);
+
+  // Grava a ordem dos chips na obra e, só se gravou, leva a mesma ordem ao Passo 1. O que o pai grava é a
+  // lista dos chips mais, no fim, os pavimentos do cadastro que não estão nela: sem isso eles manteriam a
+  // posição antiga e se intercalariam com a ordem nova. A trava (ref + estado) evita o duplo clique e o
+  // arraste fica desligado enquanto grava, para o que foi enviado ser o que vai ao Passo 1.
+  const salvarOrdem = async () => {
+    if (salvandoOrdemRef.current || !ordemMudou || !onSalvarOrdemPavimentos) return;
+    salvandoOrdemRef.current = true;
+    setSalvandoOrdem(true);
+    const enviada = ordemChips;
+    try {
+      const restantes = pavimentosSalvos.filter(n => !enviada.includes(n));
+      if (await onSalvarOrdemPavimentos([...enviada, ...restantes])) setFloors(enviada);
+    } finally {
+      salvandoOrdemRef.current = false;
+      setSalvandoOrdem(false);
+    }
+  };
 
   // Preenche o primeiro campo vazio com o nome (chip de pavimento já usado), ou cria um novo
   // campo já com o nome — mesma lógica de "próximo campo" usada pelo Enter.
@@ -439,11 +464,11 @@ export const PavimentosModal = ({ etapas, rowNumberMap = {}, customCols, onCommi
         novas.filter(e => e.parentId === taskId && e.pavimento)
              .map(e => e.pavimento.trim().toLowerCase())
       );
-      // Ordem de criação = ordem VISUAL dos chips (validFloors, que reflete o arrastar do
-      // Passo 2), não a ordem em que os checkboxes foram marcados (selectedFloors por si só
-      // só registra isso) — sem isso, reordenar os pavimentos não tinha efeito nenhum na
-      // sequência real das subtarefas criadas.
-      const ordemSelecionada = validFloors.filter(nome => selectedFloors.includes(nome));
+      // Ordem de criação = ordem VISUAL dos chips (ordemChips, que reflete o arrastar do
+      // Passo 2, salvo ou não), não a ordem em que os checkboxes foram marcados (selectedFloors
+      // por si só só registra isso) — sem isso, reordenar os pavimentos não tinha efeito nenhum
+      // na sequência real das subtarefas criadas.
+      const ordemSelecionada = ordemChips.filter(nome => selectedFloors.includes(nome));
       const paraInserir = ordemSelecionada.filter(nome => !existentes.has(nome.trim().toLowerCase()));
       puladas += ordemSelecionada.length - paraInserir.length;
       if (!paraInserir.length) return;
@@ -540,7 +565,7 @@ export const PavimentosModal = ({ etapas, rowNumberMap = {}, customCols, onCommi
                 title="Sincroniza o cadastro da obra com esta lista (adiciona os novos e exclui os removidos), sem criar subtarefas agora">
                 Salvar pré-cadastro
               </button>
-              <button className="btn btn-primary" disabled={!validFloors.length} onClick={() => { setSelectedFloors(validFloors); setStep(2); }}>
+              <button className="btn btn-primary" disabled={!validFloors.length} onClick={() => { setSelectedFloors(validFloors); setOrdemChips(validFloors); setStep(2); }}>
                 Próximo →
               </button>
             </>
@@ -625,12 +650,26 @@ export const PavimentosModal = ({ etapas, rowNumberMap = {}, customCols, onCommi
                 ? `${selectedFloors.length} de ${validFloors.length} pavimento${validFloors.length !== 1 ? 's' : ''} selecionado${selectedFloors.length !== 1 ? 's' : ''}`
                 : 'Escolha quais pavimentos serão criados:'}
             </p>
+            {/* Só aparece quando a ordem dos chips mudou ("caso seja necessário"): grava na obra e leva a
+                mesma ordem ao Passo 1. Sem salvar, a ordem vale só para criar os pavimentos agora. */}
+            {onSalvarOrdemPavimentos && ordemMudou && (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={salvarOrdem}
+                disabled={salvandoOrdem}
+                title="Grava esta ordem na obra: o Passo 1, a Medição e as Fotos passam a usá-la"
+                style={{ marginLeft: 'auto', height: 26, padding: '0 10px', fontSize: 12, gap: 5, flexShrink: 0 }}
+              >
+                <Icon name="check" size={13} />{salvandoOrdem ? 'Salvando…' : 'Salvar ordem'}
+              </button>
+            )}
             <button
               type="button"
               className="btn btn-ghost"
               onClick={() => setPavimentosCollapsed(v => !v)}
               title={pavimentosCollapsed ? 'Expandir pavimentos' : 'Recolher pavimentos'}
-              style={{ marginLeft: 'auto', width: 24, height: 24, padding: 0, flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+              style={{ marginLeft: onSalvarOrdemPavimentos && ordemMudou ? 0 : 'auto', width: 24, height: 24, padding: 0, flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center' }}
             >
               <Icon name="chevron-down" size={13} stroke={2.5}
                 style={{ transform: pavimentosCollapsed ? 'rotate(-90deg)' : 'none', transition: 'transform .12s' }} />
@@ -638,38 +677,62 @@ export const PavimentosModal = ({ etapas, rowNumberMap = {}, customCols, onCommi
           </div>
           {!pavimentosCollapsed && (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 14, flexShrink: 0 }}>
-              {validFloors.map(nome => {
+              {ordemChips.map(nome => {
                 const marcado = selectedFloors.includes(nome);
+                // Lado do chip em que o pegado vai cair: metade esquerda = antes, direita = depois.
+                const ladoDoMouse = (ev) => {
+                  const r = ev.currentTarget.getBoundingClientRect();
+                  return ev.clientX > r.left + r.width / 2;
+                };
                 return (
                   <label key={nome} className="btn btn-ghost"
                     onDragOver={ev => {
+                      if (dragFloorRef.current == null) return; // arraste de outra coisa (arquivo, texto): não é daqui
                       ev.preventDefault();
                       ev.dataTransfer.dropEffect = 'move';
-                      if (dragOverFloor === nome) return;
-                      setDragOverFloor(nome);
-                      // Reordena já durante o arraste (não só ao soltar): o usuário vê a
-                      // posição se formando em tempo real, em vez de só "saltar" no drop.
-                      const from = dragFloorRef.current;
-                      if (from && from !== nome) reorderFloors(from, nome);
+                      const depois = ladoDoMouse(ev);
+                      // Só mostra a linha onde soltar muda alguma coisa: sobre o próprio chip, ou colado
+                      // nele, a ordem continua a mesma e a linha enganaria.
+                      const muda = moverSelecionadosPara(ordemChips, new Set([dragFloorRef.current]), nome, depois) !== ordemChips;
+                      if (!muda) { if (alvoChip) setAlvoChip(null); return; }
+                      if (alvoChip?.nome !== nome || alvoChip.depois !== depois) setAlvoChip({ nome, depois });
                     }}
-                    onDragLeave={() => setDragOverFloor(cur => cur === nome ? null : cur)}
+                    // Saiu do chip (para o vão ou para fora): some a linha. Passar para um filho do próprio
+                    // chip (alça, caixa, texto) também dispara dragleave, mas aí o relatedTarget está dentro.
+                    onDragLeave={ev => { if (!ev.currentTarget.contains(ev.relatedTarget)) setAlvoChip(cur => cur?.nome === nome ? null : cur); }}
                     onDrop={ev => {
                       ev.preventDefault();
-                      dragFloorRef.current = null;
-                      setDragOverFloor(null);
+                      if (dragFloorRef.current == null) return;
+                      soltarChipEm(nome, ladoDoMouse(ev));
                     }}
-                    style={{ fontSize: 12.5, padding: '4px 10px 4px 4px', height: 28, borderRadius: 14, cursor: 'pointer',
+                    style={{ position: 'relative', fontSize: 12.5, padding: '4px 10px 4px 4px', height: 28, borderRadius: 14, cursor: 'pointer',
                              display: 'inline-flex', alignItems: 'center', gap: 4,
+                             opacity: arrastandoChip === nome ? 0.4 : 1,
                              background: marcado ? 'var(--brand-tint)' : undefined,
                              borderColor: marcado ? 'var(--brand)' : undefined,
-                             color: marcado ? 'var(--brand)' : undefined,
-                             outline: dragOverFloor === nome ? '2px solid var(--brand)' : 'none' }}>
+                             color: marcado ? 'var(--brand)' : undefined }}>
+                    {/* A linha que mostra onde o chip pegado vai ficar: no vão de 6px entre os chips. */}
+                    {alvoChip?.nome === nome && (
+                      <span aria-hidden="true" data-pav-linha={alvoChip.depois ? 'depois' : 'antes'}
+                        style={{ position: 'absolute', top: -3, bottom: -3, [alvoChip.depois ? 'right' : 'left']: -5,
+                                 width: 3, borderRadius: 2, background: 'var(--brand)', pointerEvents: 'none' }} />
+                    )}
                     <span
-                      draggable
-                      onDragStart={ev => { dragFloorRef.current = nome; ev.dataTransfer.effectAllowed = 'move'; }}
-                      onDragEnd={() => { dragFloorRef.current = null; setDragOverFloor(null); }}
+                      draggable={!salvandoOrdem}
+                      onDragStart={ev => {
+                        dragFloorRef.current = nome;
+                        ev.dataTransfer.effectAllowed = 'move';
+                        ev.dataTransfer.setData('text/plain', nome); // o Firefox só começa o arraste com algum dado
+                        // Leva o chip inteiro como imagem do arraste (senão seria só a alça pequena).
+                        const chip = ev.currentTarget.closest('label');
+                        if (chip) ev.dataTransfer.setDragImage?.(chip, 12, 14);
+                        // O esmaecido entra depois do evento: mexer no estilo dentro do dragstart deixa o
+                        // navegador capturar (ou até cancelar) o arraste com o chip já alterado.
+                        setTimeout(() => { if (dragFloorRef.current === nome) setArrastandoChip(nome); }, 0);
+                      }}
+                      onDragEnd={terminarArrasteChip}
                       title="Arrastar para reordenar"
-                      style={{ cursor: 'grab', display: 'flex', opacity: 0.45 }}
+                      style={{ cursor: salvandoOrdem ? 'default' : 'grab', display: 'flex', opacity: 0.45 }}
                     >
                       <Icon name="grip" size={11} />
                     </span>
@@ -732,6 +795,259 @@ export const PavimentosModal = ({ etapas, rowNumberMap = {}, customCols, onCommi
 // padrão (Término → Início); repetido aqui em vez de importado porque os dois arquivos não
 // compartilham essa constante hoje.
 const DEP_TIPOS = ['TI', 'TT', 'II', 'IT'];
+
+// ─── OrdemPavimentosModal — ordem dos pavimentos no filtro da Medição ─────────
+// Rascunho local com Subir/Descer e arrastar a linha para mover (HTML5, só com mouse: no toque
+// ficam as setas). Dá para marcar vários pavimentos (caixa, ou Shift + clique para um intervalo)
+// e mover todos juntos: as setas, o arraste e o "Ao topo" / "Ao fim" valem para a seleção inteira
+// quando a linha tocada faz parte dela; senão movem só a linha tocada. Gravado de uma vez no
+// Salvar (uma chamada para a obra inteira): um toque errado se desfaz no Cancelar, sem nada pela
+// metade no banco. Quem não estiver na lista (pavimento criado depois) aparece no final até
+// alguém reposicionar.
+// `onSalvar(lista)` devolve true quando gravou. A janela NÃO fecha: dá para seguir ajustando e
+// salvar de novo, e a lista gravada passa a ser a nova base da comparação (os avisos de erro e o
+// de sucesso ficam com quem chama).
+export const OrdemPavimentosModal = ({ pavimentos, onSalvar, onClose }) => {
+  const [lista, setLista] = React.useState(pavimentos);
+  // Última ordem gravada (ou a de abertura): "mudou" compara com ela, e não com a prop, que só
+  // reflete a gravação depois que quem chama recarrega os pavimentos do banco.
+  const [base, setBase] = React.useState(pavimentos);
+  const [salvando, setSalvando] = React.useState(false);
+  const [selecionados, setSelecionados] = React.useState(() => new Set());
+  const ancoraRef = React.useRef(null); // última linha clicada: ponto de partida do Shift + clique
+  const travaRef = React.useRef(false);
+  const btnRefs = React.useRef({});
+  const linhaRefs = React.useRef({});
+  const focoRef = React.useRef(null);
+  const verRef = React.useRef(null);
+  const mudou = lista.some((p, i) => p !== base[i]);
+  const qtdSel = selecionados.size;
+  const todosMarcados = lista.length > 0 && qtdSel === lista.length;
+
+  // Depois de mover, o foco volta ao botão que foi tocado (a linha troca de lugar no DOM e,
+  // sem isso, quem usa o teclado perdia o ponto a cada Subir/Descer). Com "Ao topo" / "Ao fim" a
+  // seleção pula para longe: leva a primeira (ou a última) linha dela para a área visível.
+  React.useEffect(() => {
+    if (focoRef.current) btnRefs.current[focoRef.current]?.focus();
+    focoRef.current = null;
+    if (verRef.current) linhaRefs.current[verRef.current]?.scrollIntoView?.({ block: 'nearest' });
+    verRef.current = null;
+  }, [lista]);
+
+  // Quem se move: a seleção inteira, se a linha tocada faz parte dela; senão só a linha tocada.
+  const grupoDe = (p) => (selecionados.has(p) ? selecionados : new Set([p]));
+
+  const mover = (p, delta) => {
+    if (travaRef.current) return;
+    const nova = moverSelecionados(lista, grupoDe(p), delta);
+    if (nova === lista) return; // já na ponta
+    focoRef.current = `${p}:${delta}`;
+    setLista(nova);
+  };
+  // Seta sem efeito (grupo já encostado na ponta): fica com aria-disabled, como a primeira e a
+  // última linha sempre ficaram.
+  const semMovimento = (p, delta) => moverSelecionados(lista, grupoDe(p), delta) === lista;
+
+  const levarAoExtremo = (onde) => {
+    if (travaRef.current || qtdSel === 0) return;
+    const nova = moverSelecionadosExtremo(lista, selecionados, onde);
+    if (nova === lista) return;
+    const grupo = nova.filter(p => selecionados.has(p));
+    verRef.current = onde === 'topo' ? grupo[0] : grupo[grupo.length - 1];
+    setLista(nova);
+  };
+
+  // Clique na linha (ou na caixa): marca/desmarca. Com Shift, marca tudo entre a última linha
+  // clicada e esta. A âncora é lida antes do setState: a função dele roda depois, já com a
+  // âncora trocada.
+  const clicarLinha = (p, shift) => {
+    const ancora = ancoraRef.current;
+    ancoraRef.current = p;
+    setSelecionados(atual => {
+      const novo = new Set(atual);
+      if (shift && ancora) intervaloNaLista(lista, ancora, p).forEach(n => novo.add(n));
+      else if (novo.has(p)) novo.delete(p);
+      else novo.add(p);
+      return novo;
+    });
+  };
+  // Caixa do topo (como a do e-mail): sem nenhum marcado, marca todos; com algum marcado, limpa.
+  const alternarTodos = () => {
+    ancoraRef.current = null;
+    setSelecionados(qtdSel === 0 ? new Set(lista) : new Set());
+  };
+
+  // Arrastar a linha: `dragRef` guarda quem está sendo arrastado (a lógica dos eventos não pode
+  // depender de state, que só vale no render seguinte); `arrastando` e `alvo` são só o visual:
+  // linhas esmaecidas (a seleção toda, se a linha pegada estiver nela) e uma linha azul no lado do
+  // alvo em que o item vai cair (depois, se arrastando para baixo). Só move ao soltar, para a
+  // lista não pular debaixo do mouse.
+  const dragRef = React.useRef(null);
+  const [arrastando, setArrastando] = React.useState(null);
+  const [alvo, setAlvo] = React.useState(null); // { nome, depois }
+  const terminarArraste = () => { dragRef.current = null; setArrastando(null); setAlvo(null); };
+  const soltarEm = (nomeAlvo) => {
+    const pegada = dragRef.current;
+    const depois = lista.indexOf(pegada) < lista.indexOf(nomeAlvo);
+    const nova = moverSelecionadosPara(lista, grupoDe(pegada), nomeAlvo, depois);
+    terminarArraste();
+    if (nova !== lista) setLista(nova);
+  };
+  const emArraste = arrastando != null ? grupoDe(arrastando) : null;
+
+  // Rolagem automática enquanto arrasta: com muitos pavimentos, levar um para longe exigia soltar,
+  // rolar e pegar de novo, porque o arraste nativo não rola a janela de forma confiável. Usa o mesmo
+  // cálculo da Lista (passoDeRolagem), alimentado pelo `dragover` do document: durante um arraste
+  // HTML5 o mousemove não dispara, e o dragover segue disparando mesmo com o mouse parado.
+  const corpoRef = React.useRef(null);
+  React.useEffect(() => {
+    if (arrastando == null) return undefined;
+    const sc = corpoRef.current?.closest('.modal-body'); // quem rola é o corpo da janela
+    if (!sc) return undefined;
+    let ptrY = null, raf = null;
+    const quadro = () => {
+      raf = null;
+      if (ptrY == null) return;
+      const r = sc.getBoundingClientRect();
+      // A barra de seleção fica presa em cima da área rolável e cobre as primeiras linhas: o topo
+      // "visível" da lista começa abaixo dela (o mouse sobre a barra rola para cima).
+      const barra = sc.querySelector('.pav-barra');
+      const topo = barra ? Math.max(r.top, barra.getBoundingClientRect().bottom) : r.top;
+      const passo = passoDeRolagem(ptrY, { top: topo, bottom: Math.min(r.bottom, window.innerHeight) },
+        sc.scrollTop, sc.scrollHeight - sc.clientHeight);
+      if (passo) {
+        sc.scrollTop += passo;
+        raf = requestAnimationFrame(quadro); // só continua enquanto estiver rolando
+      }
+    };
+    const aoArrastarSobre = (ev) => { ptrY = ev.clientY; if (raf == null) raf = requestAnimationFrame(quadro); };
+    document.addEventListener('dragover', aoArrastarSobre);
+    return () => {
+      document.removeEventListener('dragover', aoArrastarSobre);
+      if (raf != null) cancelAnimationFrame(raf);
+    };
+  }, [arrastando]);
+
+  const salvar = async () => {
+    if (travaRef.current || !mudou) return;
+    travaRef.current = true;
+    setSalvando(true);
+    const enviada = lista; // nada move a lista durante a gravação (mover/arrastar respeitam a trava)
+    try {
+      if (await onSalvar(enviada)) setBase(enviada);
+    } finally {
+      travaRef.current = false;
+      setSalvando(false);
+    }
+  };
+
+  return (
+    <Modal title="Ordem dos pavimentos" subtitle="Todos os pavimentos do cronograma" onClose={onClose} size="compact" draggable overlay={false}
+      footer={(
+        <>
+          <button className="btn btn-ghost" onClick={onClose} disabled={salvando}>{mudou ? 'Cancelar' : 'Fechar'}</button>
+          <button className="btn btn-primary" onClick={salvar} disabled={salvando || !mudou}>
+            <Icon name="check" size={14} />{salvando ? 'Salvando…' : 'Salvar ordem'}
+          </button>
+        </>
+      )}>
+      <div className="stack">
+        <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+          Marque vários pavimentos (na caixa, ou com Shift + clique para um intervalo) e use as setas ou
+          arraste uma das linhas marcadas para mover todos juntos. A Medição mostra, em cada mês, só os
+          pavimentos daquele mês, nesta ordem. Pavimentos novos, que ainda não estiverem aqui, aparecem no final da lista.
+        </div>
+        {lista.length === 0
+          ? <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>Nenhum pavimento nas tarefas desta obra.</div>
+          : (
+            <div ref={corpoRef}>
+              <div className="pav-barra">
+                <label className="pav-barra-todos" title={qtdSel === 0 ? 'Marcar todos' : 'Limpar a seleção'}>
+                  <input type="checkbox" checked={todosMarcados}
+                    ref={el => { if (el) el.indeterminate = qtdSel > 0 && !todosMarcados; }}
+                    onChange={alternarTodos} disabled={salvando} />
+                  <span>{qtdSel === 0 ? 'Nenhum marcado' : `${qtdSel} ${qtdSel === 1 ? 'marcado' : 'marcados'}`}</span>
+                </label>
+                <div className="pav-barra-acoes">
+                  <button type="button" className="btn btn-ghost btn-sm" title="Levar os selecionados para o início da lista"
+                    onClick={() => levarAoExtremo('topo')} disabled={qtdSel === 0 || salvando}>
+                    <Icon name="chevron-up" size={14} />Ao topo
+                  </button>
+                  <button type="button" className="btn btn-ghost btn-sm" title="Levar os selecionados para o fim da lista"
+                    onClick={() => levarAoExtremo('fim')} disabled={qtdSel === 0 || salvando}>
+                    <Icon name="chevron-down" size={14} />Ao fim
+                  </button>
+                </div>
+              </div>
+              <table className="tbl pav-lista">
+                <tbody>
+                  {lista.map((p, i) => {
+                    const marcado = selecionados.has(p);
+                    return (
+                      <tr key={p}
+                        ref={el => { linhaRefs.current[p] = el; }}
+                        className={marcado ? 'pav-sel' : undefined}
+                        draggable={!salvando}
+                        title="Arraste para mover"
+                        onClick={ev => { if (!ev.target.closest('button, input')) clicarLinha(p, ev.shiftKey); }}
+                        onDragStart={ev => {
+                          if (travaRef.current) { ev.preventDefault(); return; }
+                          dragRef.current = p;
+                          ev.dataTransfer.effectAllowed = 'move';
+                          ev.dataTransfer.setData('text/plain', p); // o Firefox só começa o arraste com algum dado
+                          // O visual esmaecido entra depois do evento: mexer no estilo dentro do dragstart
+                          // deixa o navegador capturar (ou até cancelar) o arraste com a linha já alterada.
+                          setTimeout(() => { if (dragRef.current === p) setArrastando(p); }, 0);
+                        }}
+                        onDragOver={ev => {
+                          if (dragRef.current == null) return; // arraste de outra coisa (arquivo, texto): não é daqui
+                          ev.preventDefault();
+                          ev.dataTransfer.dropEffect = 'move';
+                          // Sobre a própria linha pegada ou sobre outra do mesmo grupo: soltar aqui não faz nada.
+                          if (grupoDe(dragRef.current).has(p)) { if (alvo) setAlvo(null); return; }
+                          const depois = lista.indexOf(dragRef.current) < i;
+                          if (alvo?.nome !== p || alvo.depois !== depois) setAlvo({ nome: p, depois });
+                        }}
+                        onDrop={ev => { ev.preventDefault(); if (dragRef.current != null) soltarEm(p); }}
+                        onDragEnd={terminarArraste}
+                        style={{
+                          cursor: salvando ? 'default' : 'grab',
+                          opacity: emArraste?.has(p) ? 0.4 : 1,
+                          boxShadow: alvo?.nome === p ? `inset 0 ${alvo.depois ? '-' : ''}2px 0 var(--brand)` : undefined,
+                        }}>
+                        <td style={{ padding: '6px 0 6px 8px', width: 1 }}>
+                          <input type="checkbox" checked={marcado} aria-label={`Selecionar ${p}`}
+                            onChange={ev => clicarLinha(p, ev.nativeEvent.shiftKey)} />
+                        </td>
+                        <td style={{ padding: '6px 0', width: 1, color: 'var(--text-faint)' }} aria-hidden="true">
+                          <Icon name="grip" size={14} />
+                        </td>
+                        <td style={{ padding: '6px 8px', wordBreak: 'break-word' }}>{p}</td>
+                        <td style={{ textAlign: 'right', whiteSpace: 'nowrap', padding: '6px 8px', width: 1 }}>
+                          {/* aria-disabled em vez de disabled: botão desabilitado perde o foco (mesmo
+                              padrão do modal de pavimentos das Fotos). */}
+                          <div className="pav-acoes">
+                            <button className="icon-btn" title="Subir" aria-label={`Subir ${p}`} aria-disabled={salvando || semMovimento(p, -1)}
+                              ref={el => { btnRefs.current[`${p}:-1`] = el; }} onClick={() => mover(p, -1)}>
+                              <Icon name="chevron-up" size={14} />
+                            </button>
+                            <button className="icon-btn" title="Descer" aria-label={`Descer ${p}`} aria-disabled={salvando || semMovimento(p, 1)}
+                              ref={el => { btnRefs.current[`${p}:1`] = el; }} onClick={() => mover(p, 1)}>
+                              <Icon name="chevron-down" size={14} />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+      </div>
+    </Modal>
+  );
+};
 
 // Altura das listas do modal Vincular tarefas (px): padrão, limites do ajuste por arraste e chave onde
 // a escolha fica guardada. A tabela "Vínculos a criar" usa ALT_TOTAL_PAINEIS menos a das listas.
@@ -852,6 +1168,15 @@ export const VincularTarefasModal = ({ etapas, rowNumberMap = {}, onCommit, onCl
   const predFiltradas = React.useMemo(() => filtrarComSubarvore(buscaPred), [etapas, buscaPred]);
   const succFiltradas = React.useMemo(() => filtrarComSubarvore(buscaSucc), [etapas, buscaSucc]);
   const succRows = React.useMemo(() => leafTasks.filter(e => succSelected.includes(e.id)), [leafTasks, succSelected]);
+  // Posição de cada tarefa no cronograma: as predecessoras dos dropdowns saem nessa ordem (não na ordem em
+  // que as caixas foram marcadas), que também é a do "Vincular em sequência".
+  const posicaoNoCronograma = React.useMemo(() => new Map(etapas.map((e, i) => [e.id, i])), [etapas]);
+  // Cabeçalho de tarefa pai antes da primeira sucessora de cada trecho do mesmo pai (id da 1ª -> trecho):
+  // só quando as sucessoras vêm de MAIS de um pai (com um pai só a tabela fica como sempre).
+  const cabecalhosSucc = React.useMemo(() => {
+    const grupos = agruparPorPai(etapas, succRows.map(s => s.id));
+    return new Set(grupos.map(g => g.paiId)).size > 1 ? new Map(grupos.map(g => [g.ids[0], g])) : null;
+  }, [etapas, succRows]);
   const qtdLinks = Object.values(links).filter(Boolean).length;
   const qtdEdicoes = Object.values(edicoes).reduce((n, porDep) => n + Object.values(porDep).filter(x => Object.keys(x).length).length, 0);
   const qtdAlteracoes = qtdLinks + qtdEdicoes;
@@ -871,6 +1196,19 @@ export const VincularTarefasModal = ({ etapas, rowNumberMap = {}, onCommit, onCl
     return next;
   });
 
+  // Delete com o dropdown de predecessora em foco apaga o vínculo daquela linha (como no Project): na
+  // linha de vínculo NOVO volta a "Nenhuma" (e o tipo/folga ao padrão); no "vínculo atual" marca para
+  // remover (continua desfazível pelo botão "Desfazer", e só vale ao clicar em Aplicar).
+  const aoApertarDelete = (ev, acao) => {
+    if (ev.key !== 'Delete') return;
+    ev.preventDefault();
+    acao();
+  };
+  const limparVinculoNovo = (succId) => {
+    setLinks(l => ({ ...l, [succId]: '' }));
+    setLinkMeta(m => { const n = { ...m }; delete n[succId]; return n; });
+  };
+
   // <option> de uma predecessora, com início/término junto do nome — <option> nativo só aceita texto
   // puro (sem segunda linha/coluna própria), então entra tudo na mesma label. predSelected só guarda
   // folha (o checkbox de grupo marca os descendentes, nunca o próprio grupo), então p.inicio/dur bastam,
@@ -879,6 +1217,16 @@ export const VincularTarefasModal = ({ etapas, rowNumberMap = {}, onCommit, onCl
     const p = etapas.find(e => e.id === pid);
     const datas = p ? `${isoToBR(offsetToISO(p.inicio))} → ${isoToBR(offsetToISO(taskEndDisplay(p)))}` : '';
     return <option key={pid} value={pid}>{(p?.etapa ?? pid) + (datas ? ` · ${datas}` : '')}</option>;
+  };
+  // Opções de um dropdown de predecessora, na ordem do cronograma. Vindo de MAIS de um pai, cada trecho
+  // do mesmo pai fica num <optgroup> com o nome dele; com um pai só, lista plana como sempre.
+  const opcoesDePredecessora = (pids) => {
+    const ordenados = [...pids].sort((a, b) => (posicaoNoCronograma.get(a) ?? Infinity) - (posicaoNoCronograma.get(b) ?? Infinity));
+    const grupos = agruparPorPai(etapas, ordenados);
+    if (new Set(grupos.map(g => g.paiId)).size <= 1) return ordenados.map(opcaoPred);
+    return grupos.map((g, i) => (g.rotulo
+      ? <optgroup key={`${g.paiId}|${i}`} className="optgroup-pai" label={g.rotulo}>{g.ids.map(opcaoPred)}</optgroup>
+      : <React.Fragment key={`sem-pai|${i}`}>{g.ids.map(opcaoPred)}</React.Fragment>));
   };
 
   // Folhas (não-grupo) abaixo de `pai`, dentro da lista VISÍVEL (`lista`, não a completa) —
@@ -982,6 +1330,10 @@ export const VincularTarefasModal = ({ etapas, rowNumberMap = {}, onCommit, onCl
     if (r.ignorados > 0) {
       toast(`${r.ignorados} vínculo${r.ignorados !== 1 ? 's' : ''} já exist${r.ignorados !== 1 ? 'iam' : 'ia'} e ${r.ignorados !== 1 ? 'foram ignorados' : 'foi ignorado'}`, { tone: 'neutral' });
     }
+    // Vínculo cruzado (a predecessora já depende da sucessora, direto ou por cadeia) é recusado, como no Project.
+    if (r.ciclos.length) toast(resumoDeCiclos(etapas, r.ciclos), { tone: 'warning', icon: 'alert-triangle' });
+    // Nada entrou (tudo recusado): mantém as marcas e os pares montados, para a pessoa corrigir.
+    if (r.ciclos.length && r.etapas === etapas) return;
     // Não fecha o modal: fica fácil encadear outro grupo de vínculos na mesma sessão (ex.:
     // IMPERMEABILIZAÇÃO→REVESTIMENTO e, na sequência, PISO→TETO) sem reabrir o modal a cada
     // vez — só limpa a seleção e os pares montados, senão a seleção antiga (de um grupo já
@@ -1057,6 +1409,7 @@ export const VincularTarefasModal = ({ etapas, rowNumberMap = {}, onCommit, onCl
       size="xl"
       draggable
       resizable
+      minimizable
       overlay={false}
       onClose={onClose}
       footer={
@@ -1151,20 +1504,31 @@ export const VincularTarefasModal = ({ etapas, rowNumberMap = {}, onCommit, onCl
                   // vale somar mais uma predecessora. Só aparece o vínculo com uma predecessora MARCADA
                   // à esquerda (a tarefa escolhida); os demais da sucessora ficam fora da tela.
                   const existentes = (s.dep || []).map(d => (typeof d === 'string' ? { id: d, tipo: 'TI', lag: 0 } : d));
+                  const cabecalho = cabecalhosSucc?.get(s.id);
                   return (
                     <React.Fragment key={s.id}>
+                    {cabecalho && (
+                      <tr style={{ borderTop: '1px solid var(--border)', background: 'var(--brand-50)' }}>
+                        <td colSpan={5} style={{ padding: '6px 12px', fontSize: 11.5, fontWeight: 700, color: 'var(--brand)' }}>
+                          {cabecalho.rotulo || 'Sem tarefa pai'}
+                          <span style={{ fontWeight: 500, color: 'var(--text-muted)' }}> ({cabecalho.ids.length})</span>
+                        </td>
+                      </tr>
+                    )}
                     <tr style={{ borderTop: '1px solid var(--border)' }}>
                       <td style={{ padding: '6px 12px' }}>
                         {s.etapa}
                       </td>
                       <td style={{ padding: '6px 12px' }}>
                         <select className="input" value={links[s.id] || ''}
+                          title="Delete limpa a predecessora desta linha"
                           onChange={ev => setLinks(l => ({ ...l, [s.id]: ev.target.value }))}
+                          onKeyDown={ev => aoApertarDelete(ev, () => limparVinculoNovo(s.id))}
                           style={{ width: '100%' }}>
                           <option value="">Nenhuma</option>
                           {/* Nunca lista a própria tarefa — evita vincular uma tarefa a ela mesma
                               quando ela também está marcada do lado das predecessoras. */}
-                          {predSelected.filter(pid => pid !== s.id).map(opcaoPred)}
+                          {opcoesDePredecessora(predSelected.filter(pid => pid !== s.id))}
                         </select>
                       </td>
                       {/* Tipo/folga só fazem sentido com uma Predecessora escolhida na linha —
@@ -1196,9 +1560,11 @@ export const VincularTarefasModal = ({ etapas, rowNumberMap = {}, onCommit, onCl
                           <td style={{ padding: '4px 12px 4px 28px', fontSize: 11.5, color: 'var(--text-muted)' }}>↳ vínculo atual</td>
                           <td style={{ padding: '4px 12px' }}>
                             <select className="input" value={ed.predId || d.id} disabled={removido}
+                              title="Delete remove este vínculo"
                               onChange={ev => editarVinculo(s.id, d, { predId: ev.target.value })}
+                              onKeyDown={ev => aoApertarDelete(ev, () => editarVinculo(s.id, d, { remover: true }))}
                               style={{ width: '100%', textDecoration: removido ? 'line-through' : undefined }}>
-                              {opcoes.map(opcaoPred)}
+                              {opcoesDePredecessora(opcoes)}
                             </select>
                           </td>
                           <td style={{ padding: '4px 12px' }}>

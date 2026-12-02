@@ -23,13 +23,14 @@ import {
   moveTaskBlock, RESCHEDULE_FIELDS, applyFieldToEtapa, commitFieldChange, etapaMudouParaAgendamento, tarefasLivresForaDoInicio,
   reprogramarRestante, computeSuccessors, computeIdMap, computeRowNumberMap, filtrarComAncestrais,
   destinoNaSubarvoreDoRecorte,
+  criaCiclo, depsRecusadosPorCiclo, resumoDeCiclos, grafoDeAntecessoras, converterGrupoEmTarefa,
 } from './scheduleEngine';
 import { computeAutofillSeries } from './autofillSeries';
 import { AddColModal, RowHeightModal, PavimentosModal, ImportarEAPModal, VincularTarefasModal, TarefasLivresModal, ExcluirTarefasModal } from './cronogramaModais';
 import { TaskFormPanel } from './TaskFormPanel';
 import { OrtografiaModal } from './OrtografiaModal';
 import { substituirTokens } from './spellcheckPure';
-import { LIMITE_RESULTADOS, ancestraisRecolhidos, buscarNaLista } from './localizarPure';
+import { LIMITE_RESULTADOS, ancestraisRecolhidos, buscarNaLista, proximoPassoFoco } from './localizarPure';
 import {
   EditableCell, ColorMenu, LISTA_COL_DEFS, LISTA_BAND_LABELS, LISTA_DEFAULT_ORDER,
   LISTA_FROZEN, GUTTER_W, ROW_DRAG_COLS, VIRT_MIN,
@@ -39,8 +40,15 @@ import {
   XLSX_SUBTITLE_STYLE, aplicarEstiloLinha,
 } from './cronogramaShared';
 import { classificarConflitos } from './conflitosOkPure';
+import { usePosicaoDaTela } from './usePosicaoDaTela';
+import { alvoDistribuicao } from './distribuicaoAlvoPure';
 import { celulasAlvoFormatacao, alternarCelulaMarcada, alternarLinhaMarcada } from './alvoFormatacaoPure';
 import { passaCondicoes, passaCor, coresDaColuna } from './filtroCondicaoPure';
+import { repartirLarguras, minimosCabem } from './larguraColunasPdfPure';
+import { recorteEsquerdoDoMarquee, clipPathDoMarquee } from './marqueePure';
+import { montarSomasDosGrupos } from './excelSomaGrupos';
+import { niveisDeAgrupamento, aplicarAgrupamentoNaPlanilha, aplicarNivelDeLinhaNoXlsx } from './excelAgrupamentoPure';
+import { montarTextoDaGrade, textoExibidoParaPlanilha, mesmoTextoCopiado } from './copiaParaPlanilha';
 
 // Fallback estável para a prop `hiddenCols` (evita recriar um Set novo a cada render
 // quando o componente é usado sem o estado ligado ao Cronograma, ex.: testes isolados).
@@ -62,7 +70,7 @@ const GROUP_BLOCKED_FIELDS = new Set(['inicio', 'fim', 'avanco', 'custo', 'custo
 
 export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChange, hiddenCols = EMPTY_HIDDEN_COLS, onHiddenColsChange, rowHeights: rowHeightsProp = EMPTY_ROW_HEIGHTS, onRowHeightsChange, obraId, undo, redo, canUndo = true, canRedo = true, vinculos = [], orcamentoItensMap = {}, readOnly = false, onConflitoOk, onConflitoOkDesfazer, isAdmin = false,
   baselines = [], reprogramacoes = [], onCriarBaseline, onGerenciarBaselines, onSalvarRep, onGerenciarReps, onFeriados, onOutlineLevel, onProjectInfo, onDataInicioProjeto,
-  pavimentosSalvos = [], onPavimentosCriados, onPavimentoExcluir,
+  pavimentosSalvos = [], onPavimentosCriados, onPavimentoExcluir, onSalvarOrdemPavimentos,
   obraNome = 'Projeto', showProjSummary = false, showSummaryTasks = true, onToggleProjSummary, onToggleSummaryTasks,
   filtroResp = '', setFiltroResp,
   filtroPreset = '', setFiltroPreset, filtroPresetRange = { de: '', ate: '' }, setFiltroPresetRange,
@@ -71,9 +79,32 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
   // Derivados de etapas/vínculos calculados 1x em CronogramaFull (nunca desmonta ao trocar
   // de aba) e repassados por prop — evita recalcular sobre todas as etapas a cada remontagem.
   valorVinculadoMap = {}, custoOrcadoMap = {}, groupVals = {}, succMap = {}, wbsMap = {},
-  focusTaskId = null, selecaoRef = null }) => {
+  focusTaskId = null, selecaoRef = null,
+  // Posição de cada aba guardada no CronogramaFull (ver usePosicaoDaTela.js); sem ela a Lista nasce no início.
+  posicaoRef = null,
+  // Atalho do menu de contexto "Distribuir pesos": recebe o id do GRUPO cuja distribuição abrir (o Orçamento ×
+  // Cronograma mora fora da Lista, então quem navega é o CronogramaFull). Sem a prop (módulo não liberado para a
+  // pessoa), o item nem aparece.
+  onIrParaDistribuicao = null,
+  // Realce de alterações (estilo Project): Map<idDaTarefa, Set<'inicio'|'duracao'|'fim'>> com as células que a
+  // última edição mudou (ver realceAlteracoesPure.js). Vem do CronogramaFull por prop, e não de estado
+  // da linha, para as linhas que a virtualização monta ao rolar já nascerem realçadas.
+  realce = null, onLimparRealce }) => {
   const toast = useToast();
-  const [selectedId,     setSelectedId]     = React.useState(null);
+  // Voltar de outra aba (Medição, Gantt...) devolve a Lista onde foi deixada: rolagem da página e da grade, e a
+  // célula selecionada. Só muda quando a pessoa rola/seleciona de novo, e recarregar a página zera (ver
+  // usePosicaoDaTela.js). Fica aqui em cima porque a seleção inicial e o virtualizador dependem do que foi lido.
+  const listaScrollRef = React.useRef(null); // container rolável da lista (foco p/ navegação por setas)
+  const selecaoAtualRef = React.useRef(null); // seleção mais recente, guardada ao sair da aba
+  const { salva: posicaoSalva } = usePosicaoDaTela({
+    memoriaRef: posicaoRef, chave: 'lista', obraId, elementoRef: listaScrollRef,
+    coletarExtra: () => selecaoAtualRef.current,
+    // Aberta com pedido de foco (duplo clique na Medição, "Editar tarefa"): o foco manda na rolagem.
+    pular: !!focusTaskId?.id,
+  });
+  const selecaoSalva = posicaoSalva?.extra;
+  const tarefaExiste = (id) => id != null && etapas.some(e => e.id === id); // tarefa pode ter saído enquanto estava fora
+  const [selectedId,     setSelectedId]     = React.useState(() => (tarefaExiste(selecaoSalva?.selectedId) ? selecaoSalva.selectedId : null));
   const [showTaskForm,   setShowTaskForm]   = React.useState(false); // painel "Formulário de Tarefa" (estilo Project)
   const [showAddCol,     setShowAddCol]     = React.useState(false);
   const [deleteConfirm,  setDeleteConfirm]  = React.useState(null); // array de ids a excluir (ou null)
@@ -133,13 +164,17 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
   // Localizar/Substituir — o modal continua aberto entre trocas de aba (não desmonta como
   // ao trocar de VIEW do Cronograma, que reseta tudo sozinho), então sem isto o termo da
   // busca/troca anterior ficava preso lá até o usuário apagar na mão.
-  React.useEffect(() => {
+  const limparLocalizar = () => {
     setLocalizarTermo('');
     setSubstituirTermo('');
     setLocalizarResultados(null);
     setLocalizarSel(-1);
     localizarIdxRef.current = -1;
-  }, [activeTab]);
+  };
+  React.useEffect(() => { limparLocalizar(); }, [activeTab]);
+  // Cada abertura do Localizar (Ctrl+L) também começa limpa: o termo e os resultados da busca anterior não ficam
+  // esperando ao fechar e reabrir. useLayoutEffect para o campo já nascer vazio, sem piscar o texto antigo.
+  React.useLayoutEffect(() => { if (showLocalizar) limparLocalizar(); }, [showLocalizar]);
   const [openModoMenu,   setOpenModoMenu]   = React.useState(null); // id da tarefa com o menu de Modo aberto
   const modoMenuRef = React.useRef(null);
   React.useEffect(() => {
@@ -172,9 +207,11 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
   const [dragOverId,     setDragOverId]     = React.useState(null);
   const [dragOverPos,    setDragOverPos]    = React.useState('before'); // 'before' | 'after': de que lado da linha sob o cursor a linha arrastada cai
   const [showColPanel,   setShowColPanel]   = React.useState(false);
-  const [selectedCell,   setSelectedCell]   = React.useState(null); // { taskId, colId } — foco ativo (planilha)
-  const [selAnchor,      setSelAnchor]      = React.useState(null); // { taskId, colId } — âncora do intervalo
+  const [selectedCell,   setSelectedCell]   = React.useState(() => (tarefaExiste(selecaoSalva?.selectedCell?.taskId) ? selecaoSalva.selectedCell : null)); // { taskId, colId } — foco ativo (planilha)
+  const [selAnchor,      setSelAnchor]      = React.useState(() => (tarefaExiste(selecaoSalva?.selAnchor?.taskId) ? selecaoSalva.selAnchor : null)); // { taskId, colId } — âncora do intervalo
+  selecaoAtualRef.current = { selectedId, selectedCell, selAnchor };
   const [marquee,        setMarquee]        = React.useState(null); // retângulo "marching ants" da cópia
+  const marqueeRef = React.useRef(null); // elemento da moldura: o recorte ao rolar é aplicado direto nele
   const [painterOn,      setPainterOn]      = React.useState(false); // pincel de formatação ativo
   // Último comando de formatação da faixa (descritor, não função: o F4 roda com o estado ATUAL da
   // tela; uma closure guardada aqui carregaria etapas/seleção de um render antigo).
@@ -274,7 +311,10 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
     if (!el) return;
     setPasteSubmenuFlip(el.getBoundingClientRect().right > window.innerWidth - 8);
   }, [pasteFlyoutOpen]);
-  const listaScrollRef = React.useRef(null); // container rolável da lista (foco p/ navegação por setas)
+  // Ctrl+Enter nos editores de Valor (gravam no onBlur): avisa o onBlur que o valor já foi aplicado ao intervalo
+  // inteiro por preencherSelecao, para ele só fechar o campo e não sobrescrever o preenchimento.
+  const ctrlEnterRef = React.useRef(false);
+  const celulaAtivaRef = React.useRef(null); // { ativa, outra }: pontas do intervalo já trocadas por celulaDeEdicao
 
   // Altura das linhas da lista (ajustável na UI, estilo MS Project), persistida no navegador.
   // Mínimo 20 e não menos: o maior piso que sobra numa linha é o .lista-toggle de 18px (seta
@@ -779,6 +819,8 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
     // vazia e a rede de segurança abaixo renderizava as ~1400 linhas de uma vez — era o
     // travamento ao trocar de aba. Com um retângulo inicial a janela já nasce preenchida.
     initialRect: { width: 1, height: typeof window !== 'undefined' ? window.innerHeight : 800 },
+    // Voltando de outra aba a janela já nasce na posição guardada, sem piscar no topo antes de rolar.
+    initialOffset: posicaoSalva?.top ?? 0,
   });
   const vItems  = rowVirt.getVirtualItems();
   // Rede de segurança: se a janela virtual ficar vazia por um instante (relayout ao editar/
@@ -835,18 +877,37 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
     // Sucessora é derivada (vínculo reverso, gravado no `dep` de OUTRAS tarefas) — colar aqui
     // não usa applyFieldToEtapa como as demais colunas; ver applySuccEdits/applyBlockEdits.
     succ:      { kind: 'text',   get: e => e.isGroup ? '' : formatSucc(e.id),                  field: 'succ' },
+    // Fator peso: em branco onde a tela mostra "—" (tarefa fora de qualquer rateio), para copiar não trazer o 1
+    // padrão escondido. Vírgula decimal e sem arredondar (String, não formatNum), para copiar e colar não mudar o
+    // valor. Quem pode receber é decidido em bloqueiaEdicaoEmMassa (folha, não concluída, dentro de um rateio).
+    fatorPeso: { kind: 'number', get: e => pesoVale(e.id) ? String(e.fator_peso ?? 1).replace('.', ',') : '', field: 'fator_peso' },
   };
   const cellSpec = (colId) => {
     if (colId?.startsWith('cc_')) return { kind: 'text', get: e => (e.customCols || {})[colId] ?? '', field: colId };
     return COPY_COLS[colId] || null;
   };
+  // Texto da célula que vai para a área de transferência (é o que o Excel cola). Coluna editável em linha de tarefa
+  // mantém o valor de sempre (spec.get). Coluna calculada (Valor Total, WBS, Peso...) não tem spec e saía VAZIA, e a
+  // linha de GRUPO tem números que são a soma dos filhos (Valor Real, datas, avanço), não o campo do próprio grupo:
+  // nesses dois casos sai como a tela mostra. A grade interna de colar (cellClipRef.grid) segue como era.
+  const textoDaCelula = (e, colId) => {
+    if (!e) return '';
+    const spec = cellSpec(colId);
+    if (spec && !e.isGroup) return spec.get(e);
+    return textoExibidoParaPlanilha(colId, colFilterValue(e, colId));
+  };
+  const gravarNaAreaDeTransferencia = (texto) => {
+    try { navigator.clipboard?.writeText(texto)?.catch?.(() => { /* best-effort */ }); } catch { /* best-effort */ }
+  };
   // Copia o RETÂNGULO selecionado (grade valores+fmt) e também as LINHAS distintas do
   // intervalo (para o Ctrl++ inserir N cópias).
   // Marching ants: retângulo tracejado animado sobre a seleção copiada (estilo Excel).
-  const showMarquee = () => {
+  // `soCelulaAtiva`: o pincel de formatação só copia o formato da célula ativa, então a moldura dele
+  // contorna só ela; contornar o intervalo inteiro sugeriria que o intervalo todo foi copiado.
+  const showMarquee = (soCelulaAtiva = false) => {
     const sc = listaScrollRef.current;
     if (!sc || !selectedCell) return;
-    const a = selAnchor || selectedCell;
+    const a = soCelulaAtiva ? selectedCell : (selAnchor || selectedCell);
     const el1 = sc.querySelector(`td[data-ck="${a.taskId}|${a.colId}"]`);
     const el2 = sc.querySelector(`td[data-ck="${selectedCell.taskId}|${selectedCell.colId}"]`);
     if (!el1 || !el2) { setMarquee(null); return; }
@@ -856,8 +917,33 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
     const top    = Math.min(r1.top,  r2.top)      - scr.top  + sc.scrollTop;
     const right  = Math.max(r1.right, r2.right)   - scr.left + sc.scrollLeft;
     const bottom = Math.max(r1.bottom, r2.bottom) - scr.top  + sc.scrollTop;
-    setMarquee({ left, top, width: right - left, height: bottom - top });
+    // `tocaCongelado`: a moldura envolve coluna fixa. As células fixas não rolam e a moldura sim, então
+    // ao rolar para o lado ela não consegue acompanhá-las (ver onScroll da lista): `sl0` é o scrollLeft
+    // de quando foi desenhada.
+    const tocaCongelado = LISTA_FROZEN.includes(a.colId) || LISTA_FROZEN.includes(selectedCell.colId);
+    setMarquee({ left, top, width: right - left, height: bottom - top, sl0: sc.scrollLeft, tocaCongelado });
   };
+
+  // Borda direita da área congelada (calha + colunas fixas visíveis), a mesma conta do cabeçalho.
+  const bordaCongelado = () => GUTTER_W + LISTA_FROZEN.filter(c => !hiddenCols.has(c)).reduce((a, c) => a + getColW(c), 0);
+  // Corta da moldura a parte que rolou para baixo da área congelada (ver marqueePure.js). Direto no
+  // elemento, sem setState: rolar não pode re-renderizar a Lista inteira a cada quadro.
+  const recortarMarquee = () => {
+    const el = marqueeRef.current, sc = listaScrollRef.current;
+    if (!el || !sc || !marquee || marquee.tocaCongelado) return;
+    el.style.clipPath = clipPathDoMarquee(recorteEsquerdoDoMarquee({
+      scrollLeft: sc.scrollLeft, bordaCongelado: bordaCongelado(), left: marquee.left, width: marquee.width,
+    }));
+  };
+  // Moldura nova já nasce recortada (a lista pode estar rolada para o lado na hora do Ctrl+C).
+  React.useLayoutEffect(() => { recortarMarquee(); }, [marquee]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // A moldura está em pixels do conteúdo: se as linhas ou colunas mudam de lugar ou de tamanho
+  // (filtro, ordenação, recolher grupo, inserir/excluir, largura/ordem/ocultar coluna, altura de
+  // linha) ela fica no lugar errado. Rolar já não a apaga, então apaga aqui. A assinatura dos ids
+  // evita apagar à toa num re-render com as mesmas linhas.
+  const linhasSig = React.useMemo(() => filtrada.map(x => x.id).join('|'), [filtrada]);
+  React.useEffect(() => { setMarquee(null); }, [linhasSig, colOrder, hiddenCols, colWidths, rowHeights]);
 
   const copyCell = () => {
     if (!selectedCell) return;
@@ -871,22 +957,28 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
     if (r1 > r2) [r1, r2] = [r2, r1];
     if (c1 > c2) [c1, c2] = [c2, c1];
     const grid = [];
+    const textos = [];
     const rowClones = [];
     for (let r = r1; r <= r2; r++) {
       const e = etapas.find(x => x.id === rows[r]);
       if (!e) continue;
       rowClones.push(JSON.parse(JSON.stringify(e)));
       const gr = [];
+      const tx = [];
       for (let c = c1; c <= c2; c++) {
         const colId = cols[c];
         const spec = cellSpec(colId);
         gr.push({ colId, value: spec ? spec.get(e) : null, kind: spec?.kind, fmt: e.fmt?.[colId] });
+        tx.push(textoDaCelula(e, colId));
       }
       grid.push(gr);
+      textos.push(tx);
     }
-    cellClipRef.current = { grid };
+    // O texto fica guardado junto da grade: o Ctrl+V compara com ele para saber que veio daqui (cola com formatação).
+    const texto = montarTextoDaGrade(textos);
+    cellClipRef.current = { grid, texto };
     rowClipRef.current = rowClones; // permite Ctrl++ inserir o nº de linhas copiadas
-    try { navigator.clipboard?.writeText(grid.map(gr => gr.map(c => c.value ?? '').join('\t')).join('\n')); } catch { /* best-effort */ }
+    gravarNaAreaDeTransferencia(texto);
   };
   // Copia as células SOLTAS marcadas com Ctrl+clique (multiSelCells) — sem formato retangular
   // pra reconstruir, então sai uma lista vertical (uma célula por linha), na ordem do clique.
@@ -895,14 +987,26 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
   // de linha antiga que ficou no ref.
   const copyMultiSelCells = () => {
     cutPendingRef.current = null;
+    const textos = [];
     const grid = multiSelCells.map(({ taskId, colId }) => {
       const e = etapas.find(x => x.id === taskId);
       const spec = cellSpec(colId);
+      textos.push([textoDaCelula(e, colId)]);
       return [{ colId, value: e && spec ? spec.get(e) : null, kind: spec?.kind, fmt: e?.fmt?.[colId] }];
     });
-    cellClipRef.current = { grid };
+    const texto = montarTextoDaGrade(textos);
+    cellClipRef.current = { grid, texto };
     rowClipRef.current = null;
-    try { navigator.clipboard?.writeText(grid.map(gr => gr.map(c => c.value ?? '').join('\t')).join('\n')); } catch { /* best-effort */ }
+    gravarNaAreaDeTransferencia(texto);
+  };
+  // A cópia de LINHA (rowClipRef) existe só para o Ctrl++ inserir as linhas copiadas, e vale enquanto a
+  // moldura tracejada está na tela. Colar células apaga a moldura (setMarquee(null)), então a cópia
+  // de linha acaba junto: sem isto o Ctrl++ seguinte, mesmo depois de outras ações, trazia a cópia antiga
+  // em vez de uma linha em branco. A grade de células (cellClipRef) fica, então o Ctrl+V continua colando
+  // a mesma cópia quantas vezes for preciso. Recorte de LINHA pendente fica de fora: o Ctrl++ é quem o conclui
+  // (move a linha), e depende do rowClipRef.
+  const encerrarCopiaDeLinha = () => {
+    if (cutPendingRef.current?.type !== 'row') rowClipRef.current = null;
   };
   // Depois de colar, a seleção vira o bloco colado (da primeira à última célula) e a tela rola até a
   // última, para a pessoa ver onde terminou o que colou. A rolagem fica num efeito (abaixo): as
@@ -975,6 +1079,7 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
       cutPendingRef.current = null;
     }
     applyBlockEdits(edits);
+    encerrarCopiaDeLinha();
     if (!(destinoAmplo && destinoAmplo.length > 1)) {
       const nColunas = Math.max(...clip.grid.map(gr => gr.length));
       selecionarBlocoColado(
@@ -1052,6 +1157,7 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
     let reschedule = false;
     // Sucessora é derivada (grava no `dep` de OUTRAS tarefas) — separada e aplicada à parte.
     const succEdits = [];
+    const recusados = []; // vínculos que fechariam ciclo (a Predecessora/Sucessora colada os descarta)
     const editadas = etapas.map(e => {
       const list = byTask.get(e.id);
       if (!list) return e;
@@ -1059,6 +1165,7 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
       list.forEach(ed => {
         if (ed.field === 'succ') { succEdits.push({ taskId: ed.taskId, rawValue: ed.rawValue }); return; }
         if (bloqueiaEdicaoEmMassa(ed.field, e)) return;
+        if (ed.field === 'dep') recusados.push(...depsRecusadosPorCiclo(etapas, ed.taskId, ed.rawValue));
         const antes = ne;
         ne = applyFieldToEtapa(ne, ed.field, ed.rawValue, etapas, etapas);
         if (RESCHEDULE_FIELDS.includes(ed.field) && etapaMudouParaAgendamento(antes, ne)) reschedule = true;
@@ -1066,8 +1173,10 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
       return ne;
     });
     let novas = [...editadas, ...novos];
-    if (succEdits.length) { novas = applySuccEdits(novas, succEdits, etapas); reschedule = true; }
+    if (succEdits.length) { novas = applySuccEdits(novas, succEdits, etapas, recusados); reschedule = true; }
     onCommit(reschedule ? autoScheduleFromDeps(novas) : novas, { silent: true });
+    encerrarCopiaDeLinha(); // o que veio de fora da lista torna velha qualquer cópia de linha guardada
+    avisarCiclos(recusados);
     // A última linha colada pode ser uma tarefa NOVA (passou do fim da lista).
     const nColunas = Math.max(...grid.map(gr => gr.length));
     selecionarBlocoColado(
@@ -1125,17 +1234,27 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
     if (!selectedCell && !selectedId) return;
     ev.preventDefault();
     const clip = cellClipRef.current;
-    const internalText = clip?.grid ? clip.grid.map(gr => gr.map(c => c.value ?? '').join('\t')).join('\n') : null;
+    // O texto gravado no Ctrl+C (clip.texto) inclui as colunas calculadas, que a grade interna não leva.
+    const internalText = clip?.grid ? (clip.texto ?? null) : null;
     // Limpa a moldura tracejada (marching ants) do recorte/cópia ao colar — senão ela
     // fica "presa" na posição antiga na tela mesmo depois do colar concluído, porque só
     // o atalho Ctrl++ limpava (ver handleListKeyDown).
-    if (selectedCell && internalText === text) { pasteCell(); setMarquee(null); return; } // veio de um Ctrl+C interno recente
+    if (selectedCell && mesmoTextoCopiado(internalText, text)) { pasteCell(); setMarquee(null); return; } // veio de um Ctrl+C interno recente
     if (!selectedCell) { pasteRow(); setMarquee(null); return; }
     pasteExternalText(text);
     setMarquee(null);
   };
+  // Fundo do cabeçalho FIXO. O <thead> em si rola junto com o conteúdo (só os <th> são sticky), então o rect
+  // dele só vale com o scroll no topo; com a lista rolada ele sobe para fora da tela e a linha escondida
+  // sob o cabeçalho nunca parecia "fora". O rect dos <th> fica preso logo abaixo do topo do container.
+  const fundoCabecalho = (sc, scRect) => {
+    const th = sc.querySelector('thead tr:last-child th');
+    return th ? th.getBoundingClientRect().bottom : scRect.top;
+  };
   // Rola a linha em foco para dentro da área visível, respeitando o cabeçalho fixo.
-  const scrollRowIntoView = (taskId) => {
+  // `centralizar`: o cursor tinha saído da tela (o usuário rolou com o mouse) — como no Excel, o destino
+  // vai para o meio da área útil em vez de colar na borda (ver origemForaDaVista).
+  const scrollRowIntoView = (taskId, centralizar = false) => {
     const sc = listaScrollRef.current;
     if (!sc) return;
     const tr = sc.querySelector(`tr[data-taskid="${CSS.escape(String(taskId))}"]`);
@@ -1149,31 +1268,62 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
     }
     const scRect = sc.getBoundingClientRect();
     const trRect = tr.getBoundingClientRect();
-    const head = sc.querySelector('thead');
-    const headBottom = head ? head.getBoundingClientRect().bottom : scRect.top;
+    const headBottom = fundoCabecalho(sc, scRect);
     // Antes de o card "pinar" (ver listaPinned em Cronograma.jsx), sua altura já é
     // ~100vh mas ele começa mais abaixo na página — o fundo do container fica fora da
     // janela visível. Comparar contra esse fundo invisível nunca dispara o scroll a
     // tempo: a célula ativa "some" abaixo da dobra antes de o container perceber que
     // precisa rolar. Usa o menor entre o fundo do container e o fundo da JANELA.
     const bottomVisivel = Math.min(scRect.bottom, window.innerHeight);
+    if (centralizar) {
+      // O navegador limita o scrollTop nos extremos, então a 1ª e a última linha não rolam além do fim.
+      sc.scrollTop += (trRect.top + trRect.height / 2) - (headBottom + bottomVisivel) / 2;
+      return;
+    }
     if (trRect.top < headBottom) sc.scrollTop -= (headBottom - trRect.top);
     else if (trRect.bottom > bottomVisivel) sc.scrollTop += (trRect.bottom - bottomVisivel);
   };
+  // Largura da faixa congelada à esquerda (calha de número + colunas fixas): faz o papel do thead no eixo horizontal.
+  const larguraCongelada = () => GUTTER_W + LISTA_FROZEN.filter(c => !hiddenCols.has(c)).reduce((a, c) => a + getColW(c), 0);
   // Rola a coluna em foco para dentro da área visível horizontalmente — irmã de
   // scrollRowIntoView, mesmo raciocínio no eixo horizontal: a faixa de colunas
   // congeladas (sticky, LISTA_FROZEN + calha de número) faz o papel do thead fixo.
-  const scrollColIntoView = (taskId, colId) => {
+  const scrollColIntoView = (taskId, colId, centralizar = false) => {
     const sc = listaScrollRef.current;
     if (!sc || LISTA_FROZEN.includes(colId)) return; // congelada: sempre visível, nunca precisa rolar
     const td = sc.querySelector(`td[data-ck="${taskId}|${colId}"]`);
     if (!td) return;
     const scRect = sc.getBoundingClientRect();
     const tdRect = td.getBoundingClientRect();
-    const frozenW = GUTTER_W + LISTA_FROZEN.filter(c => !hiddenCols.has(c)).reduce((a, c) => a + getColW(c), 0);
-    const leftBound = scRect.left + frozenW;
+    const leftBound = scRect.left + larguraCongelada();
+    if (centralizar) {
+      sc.scrollLeft += (tdRect.left + tdRect.width / 2) - (leftBound + scRect.right) / 2;
+      return;
+    }
     if (tdRect.left < leftBound) sc.scrollLeft -= (leftBound - tdRect.left);
     else if (tdRect.right > scRect.right) sc.scrollLeft += (tdRect.right - scRect.right);
+  };
+  // Antes de mover a seleção pelo teclado: a célula ativa ainda aparece na janela? Se o usuário a perdeu de
+  // vista (rolou com o mouse), o destino é centralizado como no Excel; se ainda aparece, segue a rolagem
+  // mínima — andar linha a linha não pode dar pulo. Eixos separados: pode ter rolado só em um deles.
+  // Sem a linha no DOM (janela virtual) não há como medir a coluna, então ela não é centralizada.
+  const origemForaDaVista = (cell) => {
+    const sc = listaScrollRef.current;
+    if (!sc || !cell) return { linha: false, coluna: false };
+    const scRect = sc.getBoundingClientRect();
+    const tr = sc.querySelector(`tr[data-taskid="${CSS.escape(String(cell.taskId))}"]`);
+    if (!tr) return { linha: true, coluna: false };
+    const trRect = tr.getBoundingClientRect();
+    const headBottom = fundoCabecalho(sc, scRect);
+    const bottomVisivel = Math.min(scRect.bottom, window.innerHeight);
+    const linha = trRect.bottom <= headBottom || trRect.top >= bottomVisivel;
+    let coluna = false;
+    const td = LISTA_FROZEN.includes(cell.colId) ? null : sc.querySelector(`td[data-ck="${cell.taskId}|${cell.colId}"]`);
+    if (td) {
+      const tdRect = td.getBoundingClientRect();
+      coluna = tdRect.right <= scRect.left + larguraCongelada() || tdRect.left >= scRect.right;
+    }
+    return { linha, coluna };
   };
   // Rola até a última célula colada (ver selecionarBlocoColado). Roda depois do render do commit, com a
   // lista e as linhas novas já atualizadas; confere de novo se a linha ainda não estava na janela virtual.
@@ -1223,11 +1373,137 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
     if (selecaoRef) selecaoRef.current = { selectedCell, selAnchor, selectedId, multiSel, multiSelCells };
   });
   React.useEffect(() => () => { if (selecaoRef) selecaoRef.current = null; }, [selecaoRef]);
-  // Foco externo (undo/redo, "Editar tarefa"): seleciona a tarefa e rola até ela. Com `selecao` (undo/redo
-  // de uma ação feita na Lista) devolve a seleção inteira daquela ação: as mesmas células, soltas ou em
-  // intervalo, e rola até a célula ativa.
+  // Tira os filtros da Lista (todos menos a ordenação, que não esconde linha). Usado ao mostrar uma tarefa
+  // escondida (foco "revelar") e pelo "Limpar filtros" do ribbon, que acrescenta a ordenação.
+  const limparFiltrosDaLista = () => {
+    setFiltroResp('');
+    setFiltroPreset?.(''); setFiltroPresetRange?.({ de: '', ate: '' }); setFiltroTaskIds?.([]);
+    setFiltroTexto?.(''); setFiltroVinculo?.('');
+    setColumnFilters({});
+  };
+  const filtrosDaListaAtivos = !!(filtroResp || filtroPreset || filtroTaskIds.length || filtroTexto || filtroVinculo || Object.keys(columnFilters).length);
+
+  // Distância (px) entre o centro da linha e o centro da área útil da lista (entre o fundo do cabeçalho fixo e
+  // o fundo visível, a mesma conta de scrollRowIntoView). null = a linha não está no DOM (janela virtual).
+  const desvioDoCentro = (taskId) => {
+    const sc = listaScrollRef.current;
+    const tr = sc?.querySelector(`tr[data-taskid="${CSS.escape(String(taskId))}"]`);
+    if (!sc || !tr) return null;
+    const scRect = sc.getBoundingClientRect();
+    const trRect = tr.getBoundingClientRect();
+    return (trRect.top + trRect.height / 2) - (fundoCabecalho(sc, scRect) + Math.min(scRect.bottom, window.innerHeight)) / 2;
+  };
+  // Centraliza a linha no meio da área útil, não só "para dentro da tela". A lista é virtualizada: com a linha
+  // fora do DOM a rolagem é por índice e usa a altura ESTIMADA, e as linhas acima, ao serem medidas, empurram o
+  // destino. Por isso repete (poucas vezes) até a linha existir e o desvio ficar pequeno. Nas pontas da lista
+  // o navegador limita a rolagem e o desvio não zera: o limite de tentativas encerra.
+  const centralizarLinha = (taskId, restam = 5) => {
+    scrollRowIntoView(taskId, true);
+    // Ao rolar por índice o virtualizador segue "reconciliando" por até 5 s com a fórmula DELE de centro
+    // (que ignora o cabeçalho fixo): se as linhas medidas deslocam o alvo, ele puxa a lista de volta depois
+    // de já estarmos centralizados (medido: ~29px, 1 s depois, com o grupo recém-aberto). Rolar por offset
+    // para a posição atual troca esse alvo e encerra o ajuste interno dele.
+    const assentar = () => { const sc = listaScrollRef.current; if (sc) rowVirt.scrollToOffset(sc.scrollTop); };
+    if (restam <= 0) { assentar(); return; }
+    setTimeout(() => {
+      const desvio = desvioDoCentro(taskId);
+      if (desvio === null || Math.abs(desvio) > 3) centralizarLinha(taskId, restam - 1);
+      else assentar();
+    }, 120);
+  };
+
+  // Foco "revelar" (duplo clique numa tarefa da Medição ou numa predecessora/sucessora do painel de Detalhes,
+  // ver irParaTarefa): a tarefa pode estar escondida por grupo recolhido ou
+  // por filtro. Cada passo corrige uma causa (proximoPassoFoco, que não deixa repetir o mesmo passo) e o efeito
+  // de `filtrada` volta aqui quando a lista muda, para o passo seguinte. Os grupos abrem como no "Localizar"
+  // (silencioso e fora do histórico). Se o commit for barrado (cronograma do aparelho, conflito de versão) a
+  // lista não muda e nada reavisa: o relógio chama de novo, com `abriu`/`limpou` já marcados, até desistir.
+  const alvoFocoRef = React.useRef(null); // { id, abriu, limpou, timer }
+  const avancarFocoRef = React.useRef(null);
+  const encerrarFoco = () => {
+    const a = alvoFocoRef.current;
+    if (a?.timer) clearTimeout(a.timer);
+    alvoFocoRef.current = null;
+  };
+  const aguardarListaMudar = (a) => {
+    if (a.timer) clearTimeout(a.timer);
+    a.timer = setTimeout(() => avancarFocoRef.current?.(), 1200);
+  };
+  const avancarFoco = () => {
+    const a = alvoFocoRef.current;
+    if (!a) return;
+    const existe = etapas.some(e => e.id === a.id);
+    const passo = proximoPassoFoco({
+      existe,
+      visivel: filtrada.some(e => e.id === a.id),
+      gruposRecolhidos: ancestraisRecolhidos(etapas, a.id).length,
+      filtrosAtivos: filtrosDaListaAtivos,
+      abriu: a.abriu,
+      limpou: a.limpou,
+    });
+    if (passo === 'abrir') {
+      a.abriu = true;
+      const abrir = new Set(ancestraisRecolhidos(etapas, a.id));
+      onCommit(etapas.map(e => (abrir.has(e.id) ? { ...e, collapsed: false } : e)), { silent: true, skipHistory: true });
+      setNivelEstruturaValue('');
+      aguardarListaMudar(a);
+    } else if (passo === 'limpar') {
+      a.limpou = true;
+      limparFiltrosDaLista();
+      toast('Filtros da Lista removidos para mostrar a tarefa', { tone: 'neutral', icon: 'alert' });
+      aguardarListaMudar(a);
+    } else if (passo === 'rolar') {
+      encerrarFoco();
+      // Linha INTEIRA selecionada, no mesmo formato do clique na calha (primeira à última coluna visível):
+      // quem veio da Medição quer ver a tarefa inteira em destaque, não só a célula do nome. Sem
+      // scrollColIntoView de propósito: a célula ativa fica na última coluna e rolar até ela jogaria a
+      // tabela para a direita.
+      const cols = visibleColIds();
+      if (cols.length) {
+        setSelAnchor({ taskId: a.id, colId: cols[0] });
+        setSelectedCell({ taskId: a.id, colId: cols[cols.length - 1] });
+      } else {
+        const cell = { taskId: a.id, colId: 'etapa' };
+        setSelectedCell(cell); setSelAnchor(cell);
+      }
+      setSelectedId(a.id);
+      // Sem sobra de seleção anterior somando com a linha nova (selectedRowIds junta tudo).
+      setMultiSel([]); setMultiSelCols([]); setMultiSelCells([]);
+      // Foco na grade, como depois de clicar na calha: setas, Ctrl+C e Delete já valem para a linha.
+      listaScrollRef.current?.focus?.({ preventScroll: true });
+      // Depois do render da seleção, com a lista já no DOM.
+      requestAnimationFrame(() => centralizarLinha(a.id));
+    } else {
+      encerrarFoco();
+      if (existe) toast('A tarefa continua escondida na Lista. Abra o grupo ou limpe os filtros para vê-la.', { tone: 'warning', icon: 'alert-triangle' });
+    }
+  };
+  avancarFocoRef.current = avancarFoco;
+  // Vai até uma tarefa: mostra se estiver escondida, seleciona a linha inteira e centraliza. Serve ao foco
+  // vindo de fora (duplo clique na Medição) e ao duplo clique numa predecessora/sucessora do painel de Detalhes,
+  // que são o mesmo pedido, só que feito de dentro da Lista.
+  const irParaTarefa = (id) => {
+    if (!id) return;
+    encerrarFoco();
+    alvoFocoRef.current = { id, abriu: false, limpou: false, timer: null };
+    avancarFoco();
+  };
+  // ANTES do efeito de foco (a ordem importa): na montagem este não faz nada, porque o pedido ainda não existe;
+  // o efeito do foco o cria e dá o 1º passo sozinho. Invertida, o passo rodaria duas vezes na montagem.
+  React.useEffect(() => { if (alvoFocoRef.current) avancarFoco(); }, [filtrada]); // eslint-disable-line react-hooks/exhaustive-deps
+  React.useEffect(() => () => encerrarFoco(), []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Foco externo (undo/redo, "Editar tarefa", duplo clique na Medição): seleciona a tarefa e rola até ela (a
+  // Medição seleciona a LINHA inteira; os demais, só a célula do nome). Com
+  // `selecao` (undo/redo de uma ação feita na Lista) devolve a seleção inteira daquela ação: as mesmas células,
+  // soltas ou em intervalo, e rola até a célula ativa. Com `revelar` (Medição) a tarefa também é mostrada se
+  // estiver escondida e fica no meio da tela (ver avancarFoco).
   React.useEffect(() => {
     if (!focusTaskId?.id) return;
+    if (focusTaskId.revelar) {
+      irParaTarefa(focusTaskId.id);
+      return;
+    }
     const alvo = etapas.find(e => e.id === focusTaskId.id);
     const sel = focusTaskId.selecao;
     const existe = (id) => etapas.some(e => e.id === id);
@@ -1271,9 +1547,10 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
     if (key === 'ArrowLeft')  c = Math.max(0, c - 1);
     if (key === 'ArrowRight') c = Math.min(cols.length - 1, c + 1);
     const next = { taskId: rows[r], colId: cols[c] };
+    const fora = origemForaDaVista(selectedCell); // medir ANTES de mover: depois o DOM já é do destino
     setSelectedCell(next);
-    scrollRowIntoView(next.taskId);
-    scrollColIntoView(next.taskId, next.colId);
+    scrollRowIntoView(next.taskId, fora.linha);
+    scrollColIntoView(next.taskId, next.colId, fora.coluna);
     if (extend) return;                       // Shift+seta: estende o intervalo (âncora fica)
     setSelAnchor(next);                        // seta sem shift: colapsa o intervalo
     setSelectedId(rows[r]);                    // linha atual acompanha para as ações da barra
@@ -1286,14 +1563,20 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
     const r = rows.indexOf(fromCell.taskId);
     if (r < 0 || r >= rows.length - 1) return; // última linha: não move, não foca o branco
     const next = { taskId: rows[r + 1], colId: fromCell.colId };
+    const fora = origemForaDaVista(fromCell);
     setSelectedCell(next); setSelAnchor(next); setSelectedId(rows[r + 1]);
-    scrollRowIntoView(next.taskId);
+    scrollRowIntoView(next.taskId, fora.linha);
+    // Só rola a coluna se ela também saiu de vista: com o cursor visível o Enter nunca mexeu na horizontal.
+    if (fora.coluna) scrollColIntoView(next.taskId, next.colId, true);
   };
   // Ao sair da edição de uma célula (EditableCell): refoca a grade e, se confirmou com
   // Enter, desce a célula ativa uma linha (estilo Excel).
-  const exitEdit = (via) => {
+  const exitEdit = (via, valor) => {
     listaScrollRef.current?.focus?.({ preventScroll: true });
     if (via === 'enter') advanceCellDown(selectedCell);
+    // Ctrl+Enter (estilo Excel): preenche o intervalo com o valor digitado e fica onde está, sem descer.
+    // selectedCell é a célula que estava em edição (ver celulaDeEdicao).
+    else if (via === 'ctrl-enter' && selectedCell) preencherSelecao(selectedCell.colId, valor);
   };
   // ── Copiar/inserir LINHA (quando uma linha está selecionada, sem célula) ─────
   const copyRow = (idOverride) => {
@@ -1810,7 +2093,7 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
   // `seedChar`, quando presente, substitui o valor atual pelo caractere digitado —
   // estilo Excel/Project: F2 chama sem seedChar (abre só pra navegar/editar o que já
   // tinha); digitar direto chama com o caractere que acabou de ser pressionado.
-  const abrirEdicaoCelula = (cell, seedChar) => {
+  const abrirEdicaoCelula = (cell, seedChar, tentativas = 12) => {
     if (!cell || readOnly) return;
     const { taskId, colId } = cell;
     const task = filtrada.find(x => x.id === taskId);
@@ -1825,6 +2108,13 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
       // usam EditableCell: dispara o mesmo caminho do duplo-clique.
       const sc = listaScrollRef.current;
       const td = sc?.querySelector(`td[data-ck="${taskId}|${colId}"]`);
+      if (!td && tentativas > 0) {
+        // Linha fora da janela virtual (ex.: âncora de um arraste longo): ainda não tem <td>. A rolagem
+        // (evento de scroll + render do virtualizador) leva alguns quadros para montar a linha: tenta de novo
+        // a cada quadro, por até ~12, levando o caractere digitado junto.
+        requestAnimationFrame(() => abrirEdicaoCelula(cell, seedChar, tentativas - 1));
+        return;
+      }
       // Contém, não igual: o title real é "<valor>\nDuplo-clique para editar" quando a célula
       // tem conteúdo (cronogramaShared.jsx) — um seletor de igualdade exata só achava a célula
       // VAZIA, então digitar direto/F2 parou de abrir a edição em qualquer célula preenchida.
@@ -1858,11 +2148,35 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
       try { input.setSelectionRange?.(seedChar.length, seedChar.length); } catch { /* sem seleção nesse tipo de input */ }
     });
   };
+  // Digitar ou F2 com um intervalo selecionado edita a célula ATIVA — onde a seleção começou (âncora), como no
+  // Excel — e não a ponta do arraste (selectedCell). Trocar as pontas mantém o MESMO retângulo (tudo que lê o
+  // intervalo usa mínimo/máximo) e faz o resto (Enter, Ctrl+Enter, editores de Valor) tratar a célula em
+  // edição como a ativa, sem estado novo. Células soltas (Ctrl+clique) não têm âncora própria: ficam como estão.
+  // O Ctrl+Enter mantém o intervalo, então a próxima digitação cai de novo aqui com as pontas já trocadas:
+  // celulaAtivaRef lembra qual ponta é a ativa (e qual é a outra) para não trocar de novo e abrir na última.
+  const celulaDeEdicao = () => {
+    const ancora = selAnchor;
+    const mesma = (a, b) => a.taskId === b.taskId && a.colId === b.colId;
+    if (!ancora || multiSelCells.length > 1 || mesma(ancora, selectedCell)) return selectedCell;
+    const troca = celulaAtivaRef.current;
+    if (troca && mesma(troca.ativa, selectedCell) && mesma(troca.outra, ancora)) return selectedCell;
+    celulaAtivaRef.current = { ativa: ancora, outra: selectedCell };
+    setSelAnchor(selectedCell);
+    setSelectedCell(ancora);
+    // O campo abre na âncora: se ela saiu da tela (arraste longo, rolagem), traz para a vista.
+    const fora = origemForaDaVista(ancora);
+    scrollRowIntoView(ancora.taskId, fora.linha);
+    scrollColIntoView(ancora.taskId, ancora.colId, fora.coluna);
+    return ancora;
+  };
 
   // Teclado da lista: ligado ao container focável (onKeyDown), não ao document,
   // para as setas moverem a seleção de célula em vez de rolar a página.
   const handleListKeyDown = (ev) => {
-    if (ev.key === 'Escape') { setMarquee(null); cutPendingRef.current = null; if (multiSelCells.length) setMultiSelCells([]); return; } // limpa marching ants, recorte pendente e células soltas
+    // Esc limpa marching ants, recorte pendente, células soltas e o realce de alterações (só chega aqui com a grade
+    // em foco, nunca de dentro de um campo em edição: os editores têm o próprio Esc).
+    // Sem a moldura a cópia de linha também acaba (como no Excel): o Ctrl++ seguinte insere linha em branco.
+    if (ev.key === 'Escape') { setMarquee(null); cutPendingRef.current = null; rowClipRef.current = null; if (multiSelCells.length) setMultiSelCells([]); onLimparRealce?.(); return; }
     // Ctrl/Cmd + Shift + ←/→ : recuar/avançar a seleção. Vem ANTES da navegação por
     // seta (senão a seta moveria a célula) e ANTES do guard de seleção (funciona também
     // com multiSel puro). handleIndent/handleOutdent já usam selectedRowIds().
@@ -2067,7 +2381,7 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
       // F2 (estilo Excel): abre a célula selecionada para digitação.
       // Só F2 puro — com Ctrl/Alt/Meta não abre (Ctrl+F2 é o atalho de vincular em cadeia).
       if (ev.key === 'F2' && selectedCell && !readOnly && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
-        abrirEdicaoCelula(selectedCell);
+        abrirEdicaoCelula(celulaDeEdicao());
       } else if (ev.key === 'Enter' && selectedCell) {
         // Enter (estilo Excel): desce a célula ativa uma linha.
         moveSelCell('ArrowDown', false);
@@ -2086,10 +2400,10 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
         // entrega o keypress ao campo já focado, que trata o dígito sozinho e pula
         // dia > mês > ano. (Confirmado em Chromium com teclado real: 01022027 vira 01/02/2027;
         // com o preventDefault + semear de antes virava 10/02/2027.)
-        flushSync(() => abrirEdicaoCelula(selectedCell));
+        flushSync(() => abrirEdicaoCelula(celulaDeEdicao()));
       } else {
         ev.preventDefault();
-        abrirEdicaoCelula(selectedCell, ev.key);
+        abrirEdicaoCelula(celulaDeEdicao(), ev.key);
       }
     }
   };
@@ -2119,11 +2433,21 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
         painterDragRef.current = false;
         if (painterRef.current) dragCtxRef.current.applyFmtReplace(dragCtxRef.current.rangeCellList(), painterRef.current);
         setPainterOn(false);
+        setMarquee(null); // aplicou: a moldura da célula de origem sai (como no Excel)
       }
     };
     document.addEventListener('mouseup', up);
     return () => document.removeEventListener('mouseup', up);
   }, []);
+
+  // Esc cancela o pincel. Tem de ser no document: depois de clicar no botão do ribbon o foco fica nele,
+  // fora da grade, e o onKeyDown da grade (que já trata o Esc da cópia) não recebe a tecla.
+  React.useEffect(() => {
+    if (!painterOn) return undefined;
+    const esc = (ev) => { if (ev.key === 'Escape') { setPainterOn(false); setMarquee(null); } };
+    document.addEventListener('keydown', esc);
+    return () => document.removeEventListener('keydown', esc);
+  }, [painterOn]);
 
   // Arraste de seleção: extensão por coordenada + rolagem automática na borda.
   //
@@ -2257,7 +2581,10 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
     const eff = { ...(fmt?.__row || {}), ...(fmt?.[colId] || {}) };
     const dragCls = dragOverCol?.id === colId ? `drag-over-col-${dragOverCol.side}` : '';
     const { style: fmtStyle, classes: fmtClasses } = fmtToCss(eff);
-    const cls     = [cell.props.className, dragCls, ...fmtClasses].filter(Boolean).join(' ');
+    // Célula que a última edição mudou (Início/Duração/Término): fundo azul-claro por camada, que não
+    // apaga o tom de grupo, a zebra nem a cor que a pessoa escolheu para a célula (ver .lista-cel-realce).
+    const emRealce = !!realce?.get(taskId)?.has(colId);
+    const cls     = [cell.props.className, dragCls, ...fmtClasses, emRealce && 'lista-cel-realce'].filter(Boolean).join(' ');
     const selStyle = rangeSelStyle(edges);
     // Célula solta marcada com Ctrl+clique: mesma borda azul do retângulo, nas 4 arestas
     // (cada uma é sua própria "ilha", sem vizinho pra compartilhar aresta) — só quando há
@@ -2308,6 +2635,7 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
       className: cls || undefined,
       style: styled,
       'data-ck': taskId + '|' + colId,
+      'data-realce': emRealce ? '1' : undefined,
       onMouseDown: (ev) => {
         if (ev.button !== 0) return; // só o clique esquerdo mexe na seleção; o direito abre o menu
         // Clique dentro de um campo já aberto para edição é do campo, não da grade: sem esta
@@ -2476,13 +2804,15 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
     return () => document.removeEventListener('mousedown', onDown);
   }, []);
 
-  // Atalho Ctrl+L — abre o "Localizar" (estilo Excel/Project). preventDefault: o navegador
-  // usaria Ctrl+L para a barra de endereços.
+  // Atalho Ctrl+L — abre o "Localizar" (estilo Excel/Project) e, apertando de novo, fecha.
+  // preventDefault: o navegador usaria Ctrl+L para a barra de endereços. e.repeat: segurar
+  // as teclas não pode ficar abrindo e fechando.
   React.useEffect(() => {
     const handler = (e) => {
-      if ((e.ctrlKey || e.metaKey) && (e.key === 'l' || e.key === 'L')) {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key === 'l' || e.key === 'L')) {
         e.preventDefault();
-        setShowLocalizar(true);
+        if (e.repeat) return;
+        setShowLocalizar(v => !v);
       }
     };
     document.addEventListener('keydown', handler);
@@ -2504,15 +2834,10 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
     return () => document.removeEventListener('keydown', handler);
   }, [readOnly]);
 
-  // Abre (seleciona/rola até) a sucessora de um par em conflito, a partir do popover
-  // de conflitos da faixa — mesma ação do badge equivalente no Gantt.
-  const focarTarefaConflito = (taskId) => {
-    const alvo = filtrada.find(e => e.id === taskId);
-    if (!alvo) return; // fora do filtro/grupo recolhido atual — mesma limitação de Localizar
-    const cell = { taskId: alvo.id, colId: 'etapa' };
-    setSelectedCell(cell); setSelAnchor(cell); setSelectedId(alvo.id);
-    scrollRowIntoView(alvo.id);
-  };
+  // O popover de conflitos da faixa abre a sucessora de um par em conflito por irParaTarefa (a mesma ação
+  // do duplo clique da Medição): abre o grupo recolhido e limpa o filtro que escondam a tarefa, seleciona a
+  // linha inteira e centraliza. Antes só procurava entre as linhas visíveis (`filtrada`) e desistia em
+  // silêncio: com a sucessora dentro de um grupo recolhido, o clique no conflito não fazia nada.
 
   // ── Localizar (Ctrl+L) ───────────────────────────────────────────────────────
   // Procura em TODAS as colunas visíveis, pelo texto que aparece na célula (colFilterValue), sem
@@ -2533,7 +2858,10 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
   const selecionarCelula = (taskId, colId) => {
     const cell = { taskId, colId };
     setSelectedCell(cell); setSelAnchor(cell); setSelectedId(taskId);
-    scrollRowIntoView(taskId);
+    // Centraliza a ocorrência no meio da área útil (como o "Ir para tarefa" da Medição). Só "levar para
+    // dentro da tela" deixava o resultado colado na borda de baixo, meio escondido atrás do Localizar.
+    // centralizarLinha cuida da janela virtual (linha ainda fora do DOM) repetindo até assentar.
+    requestAnimationFrame(() => centralizarLinha(taskId));
     // A linha pode ainda não estar renderizada (janela virtual): a coluna rola dois quadros depois.
     requestAnimationFrame(() => requestAnimationFrame(() => scrollColIntoView(taskId, colId)));
   };
@@ -2679,16 +3007,23 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
         const cadeia = multiSel.length >= 2 ? multiSel : filtrada.filter(t => sel.has(t.id)).map(t => t.id);
         if (cadeia.length < 2) { toast('Selecione ao menos 2 tarefas (Ctrl+clique ou pela calha)', { tone: 'warning', icon: 'alert-triangle' }); return; }
         const novas = etapas.map(et => ({ ...et }));
+        const recusados = [];
         for (let i = 1; i < cadeia.length; i++) {
           const succ = novas.find(et => et.id === cadeia[i]);
           const predId = cadeia[i - 1];
           if (succ && !(succ.dep || []).some(d => (typeof d === 'string' ? d : d.id) === predId)) {
+            // Elo que fecha ciclo (ex.: a cadeia pede 1→2 mas a 1 já depende da 2) é pulado, os outros entram.
+            const ciclo = criaCiclo(novas, succ.id, predId);
+            if (ciclo) { recusados.push({ succId: succ.id, predId, ciclo }); continue; }
             succ.dep = [...(succ.dep || []), { id: predId, tipo: 'TI', lag: 0 }];
           }
         }
+        avisarCiclos(recusados);
+        const criados = cadeia.length - 1 - recusados.length;
+        if (criados <= 0) return;
         onCommit(autoScheduleFromDeps(novas));
         setMultiSel([]);
-        toast(`${cadeia.length - 1} vínculo(s) criado(s)`, { tone: 'success', icon: 'check' });
+        toast(`${criados} vínculo(s) criado(s)`, { tone: 'success', icon: 'check' });
       }
       // Insert — insere linha abaixo da tarefa selecionada
       if (e.key === 'Insert' && selectedId) {
@@ -2707,9 +3042,12 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
   // (rollup automático a partir dos filhos) ou numa tarefa já vinculada a um item de
   // orçamento (o valor vem do vínculo, não é digitável), descasando o Valor Total
   // (computeCustoOrcadoMap soma Vinculado + Real de cada folha).
+  // Fator peso: as mesmas condições da edição de uma célula só (abrirEdicaoCelula): folha, não concluída e dentro de
+  // um rateio (a tela mostra "—" fora dele). O cadeado do Distribuir pesos é barrado em applyFieldToEtapa.
   const bloqueiaEdicaoEmMassa = (field, task) =>
     (GROUP_BLOCKED_FIELDS.has(field) && task.isGroup) ||
-    (field === 'custoRealizado' && !!valorVinculadoMap[task.id]);
+    (field === 'custoRealizado' && !!valorVinculadoMap[task.id]) ||
+    (field === 'fator_peso' && (task.isGroup || !pesoVale(task.id) || effStatus(task) === 'done'));
 
   // RESCHEDULE_FIELDS/applyFieldToEtapa vêm de scheduleEngine.js — compartilhados com o
   // Formulário de Tarefa do Gantt, que precisa da mesma conversão de valor por campo.
@@ -2724,6 +3062,7 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
     // Sucessora é derivada (grava no `dep` de OUTRAS tarefas) — não passa por applyFieldToEtapa
     // como as demais colunas; separada aqui e aplicada depois via applySuccEdits.
     const succEdits = [];
+    const recusados = []; // vínculos que fechariam ciclo (descartados; a pessoa é avisada no fim)
     let novas = etapas.map(e => {
       const list = byTask.get(e.id);
       if (!list) return e;
@@ -2734,6 +3073,7 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
         if (ed.field !== undefined) {
           if (ed.field === 'succ') succEdits.push({ taskId: ed.taskId, rawValue: ed.rawValue });
           else if (!bloqueiaEdicaoEmMassa(ed.field, e)) {
+            if (ed.field === 'dep') recusados.push(...depsRecusadosPorCiclo(etapas, ed.taskId, ed.rawValue));
             const antes = ne;
             ne = applyFieldToEtapa(ne, ed.field, ed.rawValue, etapas, etapas);
             if (RESCHEDULE_FIELDS.includes(ed.field) && etapaMudouParaAgendamento(antes, ne)) reschedule = true;
@@ -2748,8 +3088,26 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
       if (fmtChanged) ne = { ...ne, fmt };
       return ne;
     });
-    if (succEdits.length) { novas = applySuccEdits(novas, succEdits, etapas); reschedule = true; }
+    if (succEdits.length) { novas = applySuccEdits(novas, succEdits, etapas, recusados); reschedule = true; }
     onCommit(reschedule ? autoScheduleFromDeps(novas) : novas, { silent: true });
+    avisarCiclos(recusados);
+  };
+  // Ctrl+Enter durante a edição (estilo Excel): grava o valor digitado em todas as células do intervalo
+  // selecionado — e nas células soltas do Ctrl+clique — que sejam da MESMA coluna da célula editada, num
+  // commit só (um Ctrl+Z desfaz tudo). Só a mesma coluna: num intervalo de várias colunas, "7" não pode virar
+  // nome de tarefa nem data. Sem intervalo, grava só a célula editada (e a seleção não desce).
+  const preencherSelecao = (colId, rawValue) => {
+    const spec = cellSpec(colId);
+    if (readOnly || !spec || !selectedCell) return;
+    const vistas = new Set();
+    const alvos = [...(multiSelCells.length > 1 ? multiSelCells : rangeCellList()), selectedCell]
+      .filter(({ taskId, colId: c }) => {
+        const chave = `${taskId}|${c}`;
+        if (c !== colId || vistas.has(chave)) return false;
+        vistas.add(chave);
+        return true;
+      });
+    applyBlockEdits(alvos.map(({ taskId }) => ({ taskId, colId, field: spec.field, rawValue })));
   };
 
   // Arraste da alcinha de preenchimento (estilo Excel): a partir da célula (ou intervalo
@@ -2860,6 +3218,13 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
     }
   };
 
+  // Vínculo cruzado (A depende de B e B de A, ou por cadeia) é recusado como no Project: o vínculo não é
+  // gravado e a pessoa é avisada. `recusados` = [{ succId, predId, ciclo }] (ver criaCiclo).
+  const avisarCiclos = (recusados) => {
+    if (!recusados.length) return;
+    toast(resumoDeCiclos(etapas, recusados), { tone: 'warning', icon: 'alert-triangle' });
+  };
+
   const handleCellSave = (id, field, rawValue) => {
     // Tratamento especial para mudança de ID (propaga referências)
     if (field === 'id') {
@@ -2887,7 +3252,7 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
     // Predecessora digitada sem corresponder a nenhuma tarefa real (ID errado, tarefa
     // ainda sem displayId etc.): parseDep descarta o token em silêncio — sem isso o
     // usuário só vê a célula "não salvar", sem entender por quê.
-    if (field === 'dep') avisarTokensNaoResolvidos(rawValue);
+    if (field === 'dep') { avisarTokensNaoResolvidos(rawValue); avisarCiclos(depsRecusadosPorCiclo(etapas, id, rawValue)); }
 
     // No-op guard: se o valor não mudou de verdade (ex.: abrir/fechar a célula sem editar,
     // ou digitar o mesmo número), não commita — senão empilha uma entrada idêntica no undo
@@ -2945,7 +3310,8 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
   // cada edição, em sequência, recalculando o mapa de sucessoras a cada passo (uma edição pode
   // afetar o que a próxima considera "antiga"). Mesma regra usada por handleSuccSave (uma linha
   // só) — aqui generalizada para N linhas no mesmo commit.
-  const applySuccEdits = (base, succEdits, resolveList) => succEdits.reduce((acc, { taskId, rawValue }) => {
+  // `recusados` (opcional): recebe as sucessoras novas descartadas por fecharem ciclo.
+  const applySuccEdits = (base, succEdits, resolveList, recusados) => succEdits.reduce((acc, { taskId, rawValue }) => {
     // Sucessora de uma tarefa-resumo não existe pra edição (a coluna já vem em branco pra
     // grupo em toda a Lista). Sem esta guarda, "nenhuma sucessora digitada" (ex.: Delete na
     // célula em branco) era interpretado como "remover todas as sucessoras atuais" — e
@@ -2956,6 +3322,17 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
     const alvos   = parseDep(rawValue, resolveList || acc);
     const novoSet = new Map(alvos.filter(a => a.id !== taskId).map(a => [a.id, a]));
     const antigos = new Set(computeSuccessors(acc)[taskId] || []);
+    // Sucessora NOVA que fecha ciclo (a própria tarefa já depende dela, direto ou por cadeia) é recusada;
+    // as que já eram sucessoras ficam como estão. Os vínculos novos desta mesma edição não se afetam entre
+    // si (todos apontam para taskId), então um grafo só serve para conferir todos.
+    const grafo = grafoDeAntecessoras(acc);
+    Array.from(novoSet.keys()).forEach(id => {
+      if (antigos.has(id)) return;
+      const ciclo = criaCiclo(acc, id, taskId, grafo);
+      if (!ciclo) return;
+      novoSet.delete(id);
+      if (recusados) recusados.push({ succId: id, predId: taskId, ciclo });
+    });
     return acc.map(e => {
       if (e.id === taskId) return e;
       const alvo = novoSet.get(e.id);
@@ -2970,7 +3347,9 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
   // Edita a Sucessora escrevendo o vínculo reverso (predecessora) nas outras tarefas.
   const handleSuccSave = (taskId, raw) => {
     avisarTokensNaoResolvidos(raw);
-    const reprog = autoScheduleFromDeps(applySuccEdits(etapas, [{ taskId, rawValue: raw }], etapas));
+    const recusados = [];
+    const reprog = autoScheduleFromDeps(applySuccEdits(etapas, [{ taskId, rawValue: raw }], etapas, recusados));
+    avisarCiclos(recusados);
     if (JSON.stringify(reprog) === JSON.stringify(etapas)) return; // sem mudança real
     onCommit(reprog);
     // Mesmo motivo do campo Predecessora (handleCellSave, acima): sem devolver o foco pra
@@ -3079,7 +3458,7 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
   };
 
   const exportExcelLista = () => {
-    import('xlsx-js-style').then(mod => {
+    import('xlsx-js-style').then(async mod => {
       const XLSX = mod.utils ? mod : mod.default; // interop: xlsx-js-style não expõe named exports estáticos como o `xlsx`
       const wb      = XLSX.utils.book_new();
       // Colunas visíveis na ordem atual: padrão (colOrder) + personalizadas (customCols não
@@ -3165,6 +3544,27 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
         }),
       ];
       const ws  = XLSX.utils.aoa_to_sheet(rows, { dateNF: 'DD/MM/YYYY' });
+      // Grupos e Total das colunas de valor saem como fórmula de soma dos filhos (regra em excelSomaGrupos.js), para
+      // acompanharem quem edita um valor na planilha. A célula guarda também o valor calculado pela tela. Isso vem
+      // ANTES do formato numérico e do estilo de grupo abaixo, que só mexem em `.z` e `.s` e preservam a fórmula.
+      const COLS_SOMA = ['custoOrcado', 'valorVinculado', 'custoReal'];
+      const somas = montarSomasDosGrupos({
+        exportadas: filtrada,
+        todas: etapas,
+        colunas: visCols.flatMap((cid, i) => (COLS_SOMA.includes(cid) ? [i] : [])),
+        primeiraLinhaExcel: HEADER_ROW + 2,
+      });
+      const comFormula = (r, c, f, valor) => {
+        const addr = XLSX.utils.encode_cell({ r, c });
+        ws[addr] = { t: 'n', v: valor ?? (Number(ws[addr]?.v) || 0), f };
+      };
+      somas.porLinha.forEach((fs, i) => Object.entries(fs).forEach(([c, f]) => comFormula(HEADER_ROW + 1 + i, Number(c), f)));
+      if (somas.total) {
+        // O Total não tem valor próprio em toda coluna (Valor Vinculado saía em branco): o valor guardado é a soma das
+        // linhas de topo, lida das células já montadas.
+        const somaTopo = (c) => somas.linhasDoTotal.reduce((s, linha) => s + (Number(ws[XLSX.utils.encode_cell({ r: linha - 1, c })]?.v) || 0), 0);
+        Object.entries(somas.total).forEach(([c, f]) => comFormula(totalRowIdx, Number(c), f, somaTopo(Number(c))));
+      }
       const rng = XLSX.utils.decode_range(ws['!ref']);
       for (let R = HEADER_ROW + 1; R <= rng.e.r; R++) {
         Object.entries(colFmts).forEach(([C, z]) => {
@@ -3183,8 +3583,28 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
       aplicarEstiloLinha(XLSX, ws, HEADER_ROW, visCols.length, XLSX_HEADER_STYLE);
       groupRowIdx.forEach(r => aplicarEstiloLinha(XLSX, ws, r, visCols.length, XLSX_GROUP_ROW_STYLE));
       aplicarEstiloLinha(XLSX, ws, totalRowIdx, visCols.length, XLSX_TOTAL_ROW_STYLE);
+      // Agrupamento do Excel (botões +/- na margem e números 1, 2, 3 no canto): cada linha leva o nível dela na EAP, contado
+      // só entre as linhas que saem (grupo recolhido na Lista sai sem as filhas). O pai fica acima das filhas, como na Lista.
+      // Título, cabeçalho e Total não entram, e nada é escondido: a planilha abre expandida.
+      const maiorNivel = aplicarAgrupamentoNaPlanilha(ws, HEADER_ROW + 1, niveisDeAgrupamento(filtrada));
       XLSX.utils.book_append_sheet(wb, ws, 'Tarefas');
-      XLSX.writeFile(wb, `lista-tarefas-${new Date().toISOString().slice(0, 10)}.xlsx`);
+      const nomeArquivo = `lista-tarefas-${new Date().toISOString().slice(0, 10)}.xlsx`;
+      if (maiorNivel > 0) {
+        // A biblioteca não grava o outlineLevelRow (maior nível de linha), que o Excel usa para desenhar a margem do
+        // agrupamento: ele entra por dentro do zip, como a anotação formatada da Medição.
+        try {
+          const bytes  = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+          const fflate = await import('fflate');
+          const novo   = aplicarNivelDeLinhaNoXlsx(bytes, maiorNivel, fflate);
+          const url = URL.createObjectURL(new Blob([novo], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+          const a = document.createElement('a');
+          a.href = url; a.download = nomeArquivo;
+          document.body.appendChild(a); a.click(); a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 2000);
+          return;
+        } catch { /* não deu para remendar o zip: sai o arquivo da biblioteca logo abaixo, que já traz o agrupamento */ }
+      }
+      XLSX.writeFile(wb, nomeArquivo);
     });
   };
 
@@ -3257,13 +3677,31 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
       // caber exatamente no espaço disponível da página (W menos as margens laterais) —
       // antes era um /4 fixo desatrelado da página/formato/quantidade de colunas, e com
       // muitas colunas visíveis a soma estourava a margem direita.
+      // Piso por coluna: valor em R$, WBS, data etc. nunca quebram de linha (a fatia
+      // proporcional ficava menor que "R$ 44.771.288,90" e o número partia na casa decimal),
+      // então cada uma ganha no mínimo a largura do seu texto mais largo; se nem assim
+      // couber na página, a fonte da tabela diminui até caber (ver larguraColunasPdfPure.js).
       const PDF_MARGIN     = { top: 25, right: 14, bottom: 14, left: 14 };
       const larguraDisp    = W - PDF_MARGIN.left - PDF_MARGIN.right;
       const pesos          = visCols.map(cid => getColW(cid));
-      const somaPesos      = pesos.reduce((s, p) => s + p, 0) || 1;
+      const SEM_QUEBRA     = new Set([...RIGHT_C, ...CENTER_C, 'wbs']);
+      const PDF_PAD        = 5 / doc.internal.scaleFactor; // mesmo padding padrão do autotable
+      const FONTE_BASE     = 10; // a largura do texto é linear no tamanho da fonte: mede uma vez e escala
+      doc.setFont('helvetica', 'bold'); // negrito (grupo, cabeçalho, total) é o pior caso
+      doc.setFontSize(FONTE_BASE);
+      const textoMax = visCols.map((cid, i) => {
+        const palavraLonga = Math.max(0, ...getLabel(cid).split(/\s+/).map(p => doc.getTextWidth(p)));
+        if (!SEM_QUEBRA.has(cid)) return palavraLonga;
+        return Math.max(palavraLonga, doc.getTextWidth(totRow[i]), ...body.map(r => doc.getTextWidth(r.vals[i])));
+      });
+      doc.setFont('helvetica', 'normal');
+      const minimasPara = (fs) => textoMax.map(t => Math.max(10, t * fs / FONTE_BASE + 2 * PDF_PAD + 0.5));
+      const FONTES_PDF = [7, 6.5, 6, 5.5, 5];
+      const fonteTab   = FONTES_PDF.find(fs => minimosCabem(minimasPara(fs), larguraDisp)) ?? FONTES_PDF[FONTES_PDF.length - 1];
+      const larguras   = repartirLarguras(pesos, minimasPara(fonteTab), larguraDisp);
       const colStyles = Object.fromEntries(visCols.map((cid, i) => [i, {
         halign: RIGHT_C.has(cid) ? 'right' : CENTER_C.has(cid) ? 'center' : 'left',
-        cellWidth: Math.max(10, pesos[i] / somaPesos * larguraDisp),
+        cellWidth: larguras[i],
       }]));
       autoTable(doc, {
         startY: 25,
@@ -3271,10 +3709,11 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
         body: body.map(r => r.vals),
         foot: [totRow],
         theme: 'grid',
-        headStyles: { fillColor: BRAND, textColor: 255, fontSize: 7, fontStyle: 'bold' },
-        bodyStyles: { fontSize: 7, textColor: 40 },
+        styles: { cellPadding: PDF_PAD },
+        headStyles: { fillColor: BRAND, textColor: 255, fontSize: fonteTab, fontStyle: 'bold' },
+        bodyStyles: { fontSize: fonteTab, textColor: 40 },
         alternateRowStyles: { fillColor: [248, 249, 250] },
-        footStyles: { fillColor: [225, 232, 242], fontStyle: 'bold', fontSize: 7 },
+        footStyles: { fillColor: [225, 232, 242], fontStyle: 'bold', fontSize: fonteTab },
         columnStyles: colStyles,
         margin: PDF_MARGIN,
         didParseCell: (data) => {
@@ -3306,6 +3745,15 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
   // de contexto (só para folha com avanço parcial, 1–99%).
   const ctxMenuTask     = ctxMenu ? etapas.find(e => e.id === ctxMenu.taskId) : null;
   const podeReprogramar = !!ctxMenuTask && !ctxMenuTask.isGroup && ctxMenuTask.avanco >= 1 && ctxMenuTask.avanco <= 99;
+  // Grupo cuja distribuição de pesos o menu abre: o grupo mais próximo, da linha para cima, que recebe itens do
+  // orçamento direto (é o que o modal reparte). Sem ele, o item não aparece.
+  const grupoPesosId = onIrParaDistribuicao && ctxMenu?.kind === 'row'
+    ? alvoDistribuicao({ etapas, id: ctxMenu.taskId, comVinculo: (id) => !!vinculadoIds?.has(id) })
+    : null;
+  const grupoPesos = grupoPesosId != null ? etapas.find(e => e.id === grupoPesosId) : null;
+  // Grupo sem nenhuma subtarefa (ficou vazio ou é um "Novo grupo" que não foi preenchido): o menu oferece
+  // "Converter em tarefa". Com filhos o grupo é de verdade, e Recuar/Avançar cuidam dele.
+  const ehGrupoVazio = !!ctxMenuTask?.isGroup && !etapas.some(e => e.parentId === ctxMenuTask.id);
 
   return (
     <>
@@ -3325,12 +3773,7 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
       {(() => {
         const hasTarget = !!(selectedCell || selectedId);
         const temFiltro = !!(filtroResp || filtroPreset || filtroTaskIds.length || filtroTexto || filtroVinculo || Object.keys(columnFilters).length || sortSpec);
-        const limparFiltros = () => {
-          setFiltroResp('');
-          setFiltroPreset?.(''); setFiltroPresetRange?.({ de: '', ate: '' }); setFiltroTaskIds?.([]);
-          setFiltroTexto?.(''); setFiltroVinculo?.('');
-          setColumnFilters({}); setSortSpec(null);
-        };
+        const limparFiltros = () => { limparFiltrosDaLista(); setSortSpec(null); };
         const tglStyle = (on) => ({
           ...btnStyle, height: 28, padding: '2px 9px', fontWeight: 700,
           background: on ? 'var(--brand)' : 'var(--surface)', color: on ? '#fff' : 'var(--text)',
@@ -3384,7 +3827,7 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
                 </button>
               )}
               <ConflitosPopover ativos={conflitosAtivos} confirmados={conflitosConfirmados} etapas={etapas}
-                numeroDaLinha={numeroDaLinha} onAbrir={focarTarefaConflito}
+                numeroDaLinha={numeroDaLinha} onAbrir={irParaTarefa}
                 onOk={onConflitoOk} onDesfazer={onConflitoOkDesfazer} podeEditar={!readOnly && !!onConflitoOk} />
               <span style={{ fontSize: 11.5, color: 'var(--text-faint)', marginLeft: 8 }}>{visible.length} de {etapas.length} tarefas</span>
               <button
@@ -3483,9 +3926,12 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
                           <div style={rowStyle}>
                             <button style={{ ...tglStyle(painterOn), width: 30, padding: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
                               onClick={() => {
-                                if (painterOn) { setPainterOn(false); return; }
+                                if (painterOn) { setPainterOn(false); setMarquee(null); return; }
                                 painterRef.current = { ...activeFmt };
                                 setPainterOn(true);
+                                // Moldura tracejada na célula de origem. Com coluna ou linha inteira como origem
+                                // não há uma célula para contornar: fica só o cursor de pincel.
+                                if (selectedCell && !multiSelCols.length) showMarquee(true); else setMarquee(null);
                               }}
                               title="Pincel: copia a formatação da seleção; clique numa célula para aplicar">
                               <Icon name="edit" size={14} />
@@ -3786,7 +4232,10 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
                           <TaskMultiSelectFilter
                             etapas={etapas} wbsMap={wbsMap}
                             selectedIds={filtroTaskIds} onApply={ids => setFiltroTaskIds?.(ids)}
-                            buttonStyle={{ width: 140 }}
+                            // Largura mínima que comporta o maior texto ("Tarefa: 1408 selecionadas", ~178 px
+                            // medidos) e nowrap: com 140 px o texto quebrava em duas linhas dentro dos 26 px do
+                            // botão. Fixa para todos os textos, senão a faixa de filtros "pula" ao marcar tarefas.
+                            buttonStyle={{ minWidth: 184, whiteSpace: 'nowrap' }}
                           />
                         </div>
                         {temFiltro && (
@@ -3933,7 +4382,13 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
       })()}
 
       {/* ── Tabela ───────────────────────────────────────────────────────── */}
-      <div ref={listaScrollRef} tabIndex={-1} onKeyDown={handleListKeyDown} onPaste={handlePasteEvent} onScroll={() => { if (marquee) setMarquee(null); }} style={{ overflow: 'auto', flex: 1, minHeight: 0, outline: 'none', userSelect: 'none', WebkitUserSelect: 'none', position: 'relative' }}>
+      <div ref={listaScrollRef} className={painterOn ? 'lista-pincel-ativo' : undefined} tabIndex={-1} onKeyDown={handleListKeyDown} onPaste={handlePasteEvent} onScroll={(ev) => {
+        if (!marquee) return;
+        // Moldura em coluna congelada não acompanha as células fixas ao rolar para o lado: apaga.
+        // Rolar na vertical mantém tudo (a moldura rola junto, por baixo do cabeçalho).
+        if (marquee.tocaCongelado) { if (ev.currentTarget.scrollLeft !== marquee.sl0) setMarquee(null); return; }
+        recortarMarquee();
+      }} style={{ overflow: 'auto', flex: 1, minHeight: 0, outline: 'none', userSelect: 'none', WebkitUserSelect: 'none', position: 'relative' }}>
         <table className="tbl tbl-lista tbl-lista-grid" style={{ minWidth: 1780 + GUTTER_W, tableLayout: 'fixed', '--lista-row-h': rowH + 'px' }}>
           {/* Larguras autoritativas por coluna. Com table-layout: fixed as larguras vêm do
               colgroup (não do conteúdo montado), então as colunas param de "dançar" ao rolar
@@ -4225,7 +4680,10 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
                       <input autoFocus type="text" defaultValue={fmtBRL(e.custo || 0)}
                         onFocus={ev => ev.target.select()}
                         style={{ width: 100, textAlign: 'right', border: 'none', outline: '2px solid var(--brand)', borderRadius: 4, padding: '2px 6px', fontSize: 12, fontFamily: 'var(--font-mono)', background: 'var(--surface)', boxSizing: 'border-box' }}
-                        onBlur={ev => { handleCellSave(e.id, 'custo', ev.target.value); setEditingCusto(null); }}
+                        onBlur={ev => {
+                          if (ctrlEnterRef.current) { ctrlEnterRef.current = false; setEditingCusto(null); return; } // já aplicado ao intervalo
+                          handleCellSave(e.id, 'custo', ev.target.value); setEditingCusto(null);
+                        }}
                         onKeyDown={ev => {
                           // Ctrl+Z cancela a edição em vez de ser engolido (ver comentário na coluna
                           // Predecessora) — senão o atalho global de desfazer fica mudo aqui.
@@ -4234,7 +4692,14 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
                             return;
                           }
                           ev.stopPropagation();
-                          if (ev.key === 'Enter') { ev.preventDefault(); ev.currentTarget.blur(); listaScrollRef.current?.focus?.({ preventScroll: true }); advanceCellDown(selectedCell); }
+                          if (ev.key === 'Enter') {
+                            ev.preventDefault();
+                            const preenche = ev.ctrlKey || ev.metaKey; // Ctrl+Enter: preenche o intervalo, não desce
+                            if (preenche) { ctrlEnterRef.current = true; preencherSelecao('custo', ev.currentTarget.value); }
+                            ev.currentTarget.blur(); listaScrollRef.current?.focus?.({ preventScroll: true });
+                            ctrlEnterRef.current = false; // o blur acima já consumiu a marca; garante que não sobra para o próximo campo
+                            if (!preenche) advanceCellDown(selectedCell);
+                          }
                           if (ev.key === 'Escape') { setEditingCusto(null); listaScrollRef.current?.focus?.({ preventScroll: true }); }
                         }}
                       />
@@ -4315,7 +4780,10 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
                       <input autoFocus type="text" defaultValue={fmtBRL(e.custoRealizado || 0)}
                         onFocus={ev => ev.target.select()}
                         style={{ width: 100, textAlign: 'right', border: 'none', outline: '2px solid var(--brand)', borderRadius: 4, padding: '2px 6px', fontSize: 12, fontFamily: 'var(--font-mono)', background: 'var(--surface)', boxSizing: 'border-box' }}
-                        onBlur={ev => { handleCellSave(e.id, 'custoRealizado', ev.target.value); setEditingCusto(null); }}
+                        onBlur={ev => {
+                          if (ctrlEnterRef.current) { ctrlEnterRef.current = false; setEditingCusto(null); return; } // já aplicado ao intervalo
+                          handleCellSave(e.id, 'custoRealizado', ev.target.value); setEditingCusto(null);
+                        }}
                         onKeyDown={ev => {
                           // Ctrl+Z cancela a edição em vez de ser engolido (ver comentário na coluna
                           // Predecessora) — senão o atalho global de desfazer fica mudo aqui.
@@ -4324,7 +4792,14 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
                             return;
                           }
                           ev.stopPropagation();
-                          if (ev.key === 'Enter') { ev.preventDefault(); ev.currentTarget.blur(); listaScrollRef.current?.focus?.({ preventScroll: true }); advanceCellDown(selectedCell); }
+                          if (ev.key === 'Enter') {
+                            ev.preventDefault();
+                            const preenche = ev.ctrlKey || ev.metaKey; // Ctrl+Enter: preenche o intervalo, não desce
+                            if (preenche) { ctrlEnterRef.current = true; preencherSelecao('custoReal', ev.currentTarget.value); }
+                            ev.currentTarget.blur(); listaScrollRef.current?.focus?.({ preventScroll: true });
+                            ctrlEnterRef.current = false; // o blur acima já consumiu a marca; garante que não sobra para o próximo campo
+                            if (!preenche) advanceCellDown(selectedCell);
+                          }
                           if (ev.key === 'Escape') { setEditingCusto(null); listaScrollRef.current?.focus?.({ preventScroll: true }); }
                         }}
                       />
@@ -4893,7 +5368,9 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
           {pavimentoOptions.map(o => <option key={o} value={o} />)}
         </datalist>
         {marquee && (
-          <div className="copy-marquee" style={{ position: 'absolute', left: marquee.left, top: marquee.top, width: marquee.width, height: marquee.height, pointerEvents: 'none', zIndex: 4 }} />
+          // zIndex 2: acima das células congeladas (1) e ABAIXO dos th fixos do cabeçalho (3, 6, 7),
+          // senão o tracejado passava por cima do cabeçalho ao rolar.
+          <div ref={marqueeRef} className="copy-marquee" style={{ position: 'absolute', left: marquee.left, top: marquee.top, width: marquee.width, height: marquee.height, pointerEvents: 'none', zIndex: 2 }} />
         )}
       </div>
 
@@ -4930,6 +5407,7 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
             canNext={idx >= 0 && idx < visible.length - 1}
             onPrev={() => { if (idx > 0) setSelectedId(visible[idx - 1].id); }}
             onNext={() => { if (idx >= 0 && idx < visible.length - 1) setSelectedId(visible[idx + 1].id); }}
+            onAbrirTarefa={irParaTarefa}
             onClose={() => setShowTaskForm(false)}
           />
         );
@@ -4972,6 +5450,8 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
           pavimentosSalvos={pavimentosSalvos}
           onPavimentosCriados={onPavimentosCriados}
           onPavimentoExcluir={onPavimentoExcluir}
+          // Só quem pode editar grava a ordem (a Medição usa a mesma regra); sem a função o botão não aparece.
+          onSalvarOrdemPavimentos={readOnly ? undefined : onSalvarOrdemPavimentos}
           isAdmin={isAdmin}
           onClose={() => setShowPavimentos(false)}
         />
@@ -5166,6 +5646,17 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
           }}>
             ← Avançar (promover)
           </button>
+          {ehGrupoVazio && (
+            <button
+              title="Este grupo não tem subtarefas: volta a ser uma tarefa comum (Ctrl+Z desfaz)"
+              onClick={() => {
+                onCommit(converterGrupoEmTarefa(ctxMenu.taskId, etapas));
+                toast(`"${ctxMenuTask.etapa}" voltou a ser uma tarefa comum`, { tone: 'success', icon: 'check' });
+                setCtxMenu(null);
+              }}>
+              Converter em tarefa
+            </button>
+          )}
           <hr />
           <button onClick={() => {
             const ids = selectedRowIds(); ids.add(ctxMenu.taskId);
@@ -5186,6 +5677,16 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
               <hr />
               <button onClick={() => { onCommit(reprogramarRestante(ctxMenu.taskId, etapas)); setCtxMenu(null); }}>
                 <Icon name="calendar" size={13} style={{ marginRight: 6 }} />Reprogramar restante
+              </button>
+            </>
+          )}
+          {grupoPesos && (
+            <>
+              <hr />
+              <button
+                title={`Abre o Distribuir pesos de "${grupoPesos.etapa}" em Orçamento × Cronograma${grupoPesos.id !== ctxMenu.taskId ? ' (o grupo que reparte o peso desta tarefa)' : ''}`}
+                onClick={() => { onIrParaDistribuicao(grupoPesos.id); setCtxMenu(null); }}>
+                <Icon name="chart" size={13} style={{ marginRight: 6 }} />Distribuir pesos (Orç. × Cronograma)
               </button>
             </>
           )}

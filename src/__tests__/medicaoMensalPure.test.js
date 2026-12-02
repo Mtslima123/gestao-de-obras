@@ -1,13 +1,20 @@
 // Testes unitários da lógica pura da Medição Mensal.
 // Roda em node (sem browser/Supabase). Executar: npm test
 import { describe, it, expect } from 'vitest';
+import { unzipSync, zipSync, strFromU8, strToU8 } from 'fflate';
+import XLSX from 'xlsx-js-style';
 import {
   buildItensMedicao, listarTarefasForaDoMes, computeArvoreMedicao, computeTotaisMedicao,
   gruposParaNivel, buildSnapshotFechamento, snapshotDeFechamento, hidratarSnapshot, computeDisciplinaInfo,
   parsePercInput, aceitarDigitacaoPerc, percParaCampo, concluirEdicaoPerc,
   resultadoAbertura, resultadoGravacaoCondicional, MSG_ERRO_CARGA_MEDICAO,
   computeArvoreForaDoMes, computeResumo, validarAbertura, validarFechamento, detectarDefasagem,
-  mesesDaMedicao, mergePercMedido, ordenarPavimentos, chavePavimento,
+  mesesDaMedicao, mesesDoSeletor, avaliarInicioMedicao, mergePercMedido, ordenarPavimentos, chavePavimento, previstoDefasado,
+  LIMITE_ANOTACAO, normalizarAnotacao, linhasDaAnotacao,
+  PALETA_ANOTACAO, lerAnotacao, escreverAnotacao, textoPuroDaAnotacao, anotacaoTemFormato,
+  quebrarRunsEmLinhas, siRicoDoExcel, aplicarTextoRicoNoXlsx,
+  linhasPrevistoDefasado, ehDuploCliqueNaLinha, lerMemoriaMedicao, gravarMemoriaMedicao, escolherMesDaMedicao,
+  previstoDoRecorte,
 } from '../modules/cronograma/medicaoMensalPure';
 import { dateToOffset } from '../modules/cronograma/cronogramaDateUtils';
 
@@ -700,6 +707,108 @@ describe('mesesDaMedicao', () => {
   });
 });
 
+describe('mesesDoSeletor: meses antes do início não aparecem na lista', () => {
+  const months = [{ key: '2026-07' }, { key: '2026-08' }, { key: '2026-09' }, { key: '2026-10' }];
+  const keys = (l) => l.map(m => m.key);
+
+  it('sem mês inicial lista o cronograma inteiro', () => {
+    expect(mesesDoSeletor(months, null)).toEqual(months);
+    expect(mesesDoSeletor(months, '', { '2026-07': 'rascunho' })).toEqual(months);
+  });
+
+  it('com mês inicial, tira os anteriores e mantém ele e os seguintes', () => {
+    expect(keys(mesesDoSeletor(months, '2026-09'))).toEqual(['2026-09', '2026-10']);
+    expect(keys(mesesDoSeletor(months, '2026-07'))).toEqual(['2026-07', '2026-08', '2026-09', '2026-10']);
+  });
+
+  it('mês anterior ao início que já tem medição continua na lista (registro não fica sem acesso)', () => {
+    expect(keys(mesesDoSeletor(months, '2026-09', { '2026-08': 'fechada' }))).toEqual(['2026-08', '2026-09', '2026-10']);
+    expect(keys(mesesDoSeletor(months, '2026-10', { '2026-07': 'aprovada', '2026-09': 'rascunho' }))).toEqual(['2026-07', '2026-09', '2026-10']);
+  });
+
+  it('não altera a cadeia de aprovação (mesesDaMedicao) nem a lista recebida', () => {
+    const copia = [...months];
+    mesesDoSeletor(months, '2026-09', { '2026-08': 'fechada' });
+    expect(months).toEqual(copia);
+    expect(keys(mesesDaMedicao(months, '2026-09'))).toEqual(['2026-09', '2026-10']);
+  });
+});
+
+describe('avaliarInicioMedicao: o que impede de mudar o início da medição', () => {
+  // Cronograma de jan a abr/2026; o caso real da obra PULSE tinha uma medição aberta em
+  // set/2025, mês que o cronograma atual não tem mais.
+  const months = [{ key: '2026-01' }, { key: '2026-02' }, { key: '2026-03' }, { key: '2026-04' }];
+  const orfa = { mes_referencia: '2025-09', status: 'rascunho' };
+  const meses = (l) => l.map(m => m.mes);
+
+  it('sem nenhuma medição, nada impede em nenhuma escolha', () => {
+    expect(avaliarInicioMedicao({ escolha: '', mesInicial: null, mesesComMedicao: [], months }).impedem).toEqual([]);
+    expect(avaliarInicioMedicao({ escolha: '2026-03', mesInicial: null, mesesComMedicao: [], months }).impedem).toEqual([]);
+  });
+
+  it('não bloqueia quando a escolha é o que já vale (sem mudança), mesmo com medição na obra', () => {
+    // Era o aviso vermelho falso: o modal abre em "Primeiro mês do cronograma" (início null) e
+    // a obra tem medição, mas nada está sendo alterado.
+    const r = avaliarInicioMedicao({ escolha: '', mesInicial: null, mesesComMedicao: [orfa], months });
+    expect(r.semMudanca).toBe(true);
+    expect(r.impedem).toEqual([]);
+    expect(r.voltandoAoCronograma).toBe(false);
+    const r2 = avaliarInicioMedicao({ escolha: '2026-02', mesInicial: '2026-02', mesesComMedicao: [{ mes_referencia: '2026-02', status: 'fechada' }], months });
+    expect(r2.semMudanca).toBe(true);
+    expect(r2.impedem).toEqual([]);
+  });
+
+  it('proteção mantida: início num mês bloqueia se existe medição ANTES dele', () => {
+    const l = [{ mes_referencia: '2026-01', status: 'fechada' }, { mes_referencia: '2026-03', status: 'rascunho' }];
+    expect(meses(avaliarInicioMedicao({ escolha: '2026-02', mesInicial: null, mesesComMedicao: l, months }).impedem)).toEqual(['2026-01']);
+    expect(meses(avaliarInicioMedicao({ escolha: '2026-04', mesInicial: null, mesesComMedicao: l, months }).impedem)).toEqual(['2026-01', '2026-03']);
+  });
+
+  it('medição no próprio mês escolhido ou depois dele não impede', () => {
+    const l = [{ mes_referencia: '2026-02', status: 'rascunho' }, { mes_referencia: '2026-03', status: 'aprovada' }];
+    expect(avaliarInicioMedicao({ escolha: '2026-02', mesInicial: null, mesesComMedicao: l, months }).impedem).toEqual([]);
+  });
+
+  it('proteção mantida: voltar ao primeiro mês do cronograma bloqueia se há qualquer medição', () => {
+    const l = [{ mes_referencia: '2026-03', status: 'rascunho' }];
+    const r = avaliarInicioMedicao({ escolha: '', mesInicial: '2026-03', mesesComMedicao: l, months });
+    expect(r.voltandoAoCronograma).toBe(true);
+    expect(meses(r.impedem)).toEqual(['2026-03']);
+    // sem medição nenhuma, voltar é livre
+    expect(avaliarInicioMedicao({ escolha: '', mesInicial: '2026-03', mesesComMedicao: [], months }).impedem).toEqual([]);
+  });
+
+  it('o caso da PULSE: medição só em mês fora do cronograma é nomeada, e continua impedindo (a RPC conta toda linha)', () => {
+    const r = avaliarInicioMedicao({ escolha: '2026-03', mesInicial: null, mesesComMedicao: [orfa], months });
+    expect(r.impedem).toEqual([{ mes: '2025-09', status: 'rascunho', foraDoCronograma: true }]);
+    expect(meses(r.foraDoCronograma)).toEqual(['2025-09']);
+  });
+
+  it('foraDoCronograma lista só os meses sem correspondência no cronograma, em ordem', () => {
+    const l = [
+      { mes_referencia: '2026-02', status: 'fechada' },
+      { mes_referencia: '2027-05', status: 'rascunho' },
+      { mes_referencia: '2025-09', status: 'rascunho' },
+    ];
+    const r = avaliarInicioMedicao({ escolha: '', mesInicial: null, mesesComMedicao: l, months });
+    expect(meses(r.foraDoCronograma)).toEqual(['2025-09', '2027-05']);
+  });
+
+  it('não depende da ordem em que o banco devolveu os meses e não altera a lista recebida', () => {
+    const l = [{ mes_referencia: '2026-03', status: 'fechada' }, { mes_referencia: '2026-01', status: 'fechada' }];
+    const copia = [...l];
+    const r = avaliarInicioMedicao({ escolha: '2026-04', mesInicial: null, mesesComMedicao: l, months });
+    expect(meses(r.impedem)).toEqual(['2026-01', '2026-03']);
+    expect(l).toEqual(copia);
+  });
+
+  it('tolera lista ainda não carregada (sem argumentos opcionais)', () => {
+    expect(avaliarInicioMedicao({ escolha: '2026-02', mesInicial: null })).toEqual({
+      semMudanca: false, impedem: [], voltandoAoCronograma: false, foraDoCronograma: [],
+    });
+  });
+});
+
 describe('ordenarPavimentos', () => {
   it('segue a ordem de cadastro, não a alfabética', () => {
     const cadastro = ['Subsolo 1', 'Térreo', '1º tipo', '2º tipo', '10º tipo'];
@@ -737,6 +846,322 @@ describe('ordenarPavimentos', () => {
   });
 });
 
+describe('previstoDoRecorte (previsto do mês e acumulado seguem o filtro da tela)', () => {
+  // Mês com 5,44% da obra e acumulado de 61,44% (o que vinha até o mês anterior é 56,00%).
+  const base = { previstoMes: 5.44, previstoAcumulado: 61.44, valorTotalBase: 1000 };
+
+  it('sem filtro (recorte com todo o previsto) devolve os valores originais', () => {
+    expect(previstoDoRecorte({ ...base, valorPrevistoRecorte: 1000 })).toEqual({ mes: 5.44, acumulado: 61.44 });
+  });
+
+  it('recorte com 20% do previsto: o mês cai a 20% e o acumulado troca só a parte do mês', () => {
+    const r = previstoDoRecorte({ ...base, valorPrevistoRecorte: 200 });
+    expect(r.mes).toBeCloseTo(1.088, 6);
+    // 56,00 (até o mês anterior, da obra inteira) + 1,088 (mês do recorte)
+    expect(r.acumulado).toBeCloseTo(57.088, 6);
+  });
+
+  it('a diferença entre acumulado e mês continua sendo o que vinha até o mês anterior', () => {
+    for (const valorPrevistoRecorte of [0, 120, 500, 999]) {
+      const r = previstoDoRecorte({ ...base, valorPrevistoRecorte });
+      expect(r.acumulado - r.mes).toBeCloseTo(56, 9);
+    }
+  });
+
+  it('recorte só com itens fora do mês (sem previsto): mês 0 e acumulado igual ao do mês anterior', () => {
+    const r = previstoDoRecorte({ ...base, valorPrevistoRecorte: 0 });
+    expect(r.mes).toBe(0);
+    expect(r.acumulado).toBeCloseTo(56, 9);
+  });
+
+  it('sem previsto nenhum no mês (valorTotalBase 0) não divide por zero e devolve o que veio', () => {
+    expect(previstoDoRecorte({ previstoMes: 0, previstoAcumulado: 40, valorPrevistoRecorte: 0, valorTotalBase: 0 }))
+      .toEqual({ mes: 0, acumulado: 40 });
+  });
+
+  it('casa com o executado do mês: executado de todo o recorte não passa do previsto do recorte', () => {
+    // Recorte de 200 do total de 1000; executar 100% dele dá 200/1000 do mês.
+    const r = previstoDoRecorte({ ...base, valorPrevistoRecorte: 200 });
+    const executadoMesPct = (200 / 1000) * base.previstoMes; // mesma escala (% da obra)
+    expect(executadoMesPct).toBeCloseTo(r.mes, 9);
+  });
+});
+
+describe('previstoDefasado (previsto congelado x cronograma de hoje)', () => {
+  const aberta = { status: 'rascunho', perc_previsto: 5.59, perc_previsto_acumulado: 32.53 };
+
+  it('sem diferença não oferece nada', () => {
+    expect(previstoDefasado(aberta, { percPrevisto: 5.59, percPrevistoAcumulado: 32.53 })).toBeNull();
+  });
+
+  it('diferença que nem aparece nos 2 decimais da tela não conta', () => {
+    expect(previstoDefasado(aberta, { percPrevisto: 5.5949, percPrevistoAcumulado: 32.5349 })).toBeNull();
+  });
+
+  it('acumulado mudou: devolve congelado e atual só dele', () => {
+    const r = previstoDefasado(aberta, { percPrevisto: 5.59, percPrevistoAcumulado: 34.1 });
+    expect(r.acumulado).toEqual({ congelado: 32.53, atual: 34.1 });
+    expect(r.mes).toBeNull();
+  });
+
+  it('mês mudou: devolve só o mês', () => {
+    const r = previstoDefasado(aberta, { percPrevisto: 6.2, percPrevistoAcumulado: 32.53 });
+    expect(r.mes).toEqual({ congelado: 5.59, atual: 6.2 });
+    expect(r.acumulado).toBeNull();
+  });
+
+  it('o banco devolve numeric como texto às vezes: compara como número', () => {
+    const r = previstoDefasado({ status: 'rascunho', perc_previsto: '5.59', perc_previsto_acumulado: '32.53' }, { percPrevisto: 5.59, percPrevistoAcumulado: 34 });
+    expect(r.acumulado).toEqual({ congelado: 32.53, atual: 34 });
+  });
+
+  it('só vale para medição aberta: fechada e aprovada mudam pelo Reabrir', () => {
+    const live = { percPrevisto: 9, percPrevistoAcumulado: 40 };
+    expect(previstoDefasado({ ...aberta, status: 'fechada' }, live)).toBeNull();
+    expect(previstoDefasado({ ...aberta, status: 'aprovada' }, live)).toBeNull();
+    expect(previstoDefasado(null, live)).toBeNull();
+  });
+
+  it('nada congelado (registro antigo) ou mês ainda não comparável: não oferece aquele campo', () => {
+    expect(previstoDefasado({ status: 'rascunho', perc_previsto: null, perc_previsto_acumulado: null }, { percPrevisto: 9, percPrevistoAcumulado: 40 })).toBeNull();
+    // lista de itens ainda carregando: percPrevisto null, só o acumulado conta
+    const r = previstoDefasado(aberta, { percPrevisto: null, percPrevistoAcumulado: 34 });
+    expect(r.acumulado).not.toBeNull();
+    expect(r.mes).toBeNull();
+    expect(previstoDefasado(aberta, { percPrevisto: null, percPrevistoAcumulado: 32.53 })).toBeNull();
+  });
+});
+
+describe('normalizarAnotacao', () => {
+  it('tira o espaço e as linhas das pontas e unifica \\r\\n', () => {
+    expect(normalizarAnotacao('  \n Primeira\r\nSegunda \r\n\r\n')).toBe('Primeira\nSegunda');
+  });
+
+  it('vazio, só espaço e nulo viram texto vazio', () => {
+    expect(normalizarAnotacao('')).toBe('');
+    expect(normalizarAnotacao('   \n  ')).toBe('');
+    expect(normalizarAnotacao(null)).toBe('');
+    expect(normalizarAnotacao(undefined)).toBe('');
+  });
+
+  it('corta no limite', () => {
+    expect(normalizarAnotacao('a'.repeat(LIMITE_ANOTACAO + 50))).toHaveLength(LIMITE_ANOTACAO);
+  });
+});
+
+describe('linhasDaAnotacao', () => {
+  it('sem texto não gera linha nenhuma', () => {
+    expect(linhasDaAnotacao('', 40)).toEqual([]);
+    expect(linhasDaAnotacao('  \n ', 40)).toEqual([]);
+    expect(linhasDaAnotacao(null, 40)).toEqual([]);
+  });
+
+  it('texto curto fica numa linha só', () => {
+    expect(linhasDaAnotacao('Aguardando liberação do cliente', 40)).toEqual(['Aguardando liberação do cliente']);
+  });
+
+  it('quebra em espaço quando passa da largura', () => {
+    expect(linhasDaAnotacao('um dois três quatro cinco', 10)).toEqual(['um dois', 'três', 'quatro', 'cinco']);
+  });
+
+  it('respeita as quebras de linha digitadas, inclusive a linha em branco', () => {
+    expect(linhasDaAnotacao('Item 1\n\nItem 2', 40)).toEqual(['Item 1', '', 'Item 2']);
+    expect(linhasDaAnotacao('Item 1\r\nItem 2', 40)).toEqual(['Item 1', 'Item 2']);
+  });
+
+  it('palavra maior que a linha é cortada em pedaços', () => {
+    expect(linhasDaAnotacao('abcdefghij', 4)).toEqual(['abcd', 'efgh', 'ij']);
+    expect(linhasDaAnotacao('oi abcdefghij', 4)).toEqual(['oi', 'abcd', 'efgh', 'ij']);
+  });
+
+  it('largura inválida não trava: usa 1 coluna', () => {
+    expect(linhasDaAnotacao('ab', 0)).toEqual(['a', 'b']);
+  });
+});
+
+describe('anotação formatada: negrito e cor', () => {
+  const MARCADA = '<b>Atenção:</b> prazo <span style="color:#C62828">vermelho</span>\nlinha 2';
+  const simples = (texto, negrito = false, cor = null) => ({ texto, negrito, cor });
+
+  it('lerAnotacao separa parágrafos e trechos com o formato de cada um', () => {
+    expect(lerAnotacao(MARCADA)).toEqual([
+      [simples('Atenção:', true), simples(' prazo '), simples('vermelho', false, '#C62828')],
+      [simples('linha 2')],
+    ]);
+  });
+
+  it('texto simples de antes lê igual, com linha em branco como parágrafo vazio', () => {
+    expect(lerAnotacao('Primeira\n\nTerceira')).toEqual([[simples('Primeira')], [], [simples('Terceira')]]);
+    expect(lerAnotacao('Windows\r\nquebra')).toEqual([[simples('Windows')], [simples('quebra')]]);
+    expect(lerAnotacao('')).toEqual([[]]);
+    expect(lerAnotacao(null)).toEqual([[]]);
+  });
+
+  it('negrito e cor juntos, em qualquer ordem de aninhamento', () => {
+    expect(lerAnotacao('<b><span style="color:#2E7D32">ok</span></b>')).toEqual([[simples('ok', true, '#2E7D32')]]);
+    expect(lerAnotacao('<span style="color:#2E7D32"><b>ok</b></span>')).toEqual([[simples('ok', true, '#2E7D32')]]);
+  });
+
+  it('cor em minúscula é normalizada para a da paleta', () => {
+    expect(lerAnotacao('<span style="color:#c62828">x</span>')[0][0].cor).toBe('#C62828');
+  });
+
+  it('só as cores da paleta valem: outra cor vira cor padrão, mantendo o texto', () => {
+    expect(lerAnotacao('<span style="color:#123456">x</span>')).toEqual([[simples('x')]]);
+    expect(PALETA_ANOTACAO.filter(c => c.hex).map(c => c.hex)).toEqual(['#C62828', '#1C4584', '#2E7D32', '#E65100']);
+  });
+
+  it('marca desconhecida e HTML solto são texto comum, nunca marca', () => {
+    expect(textoPuroDaAnotacao('<script>alert(1)</script>')).toBe('<script>alert(1)</script>');
+    expect(textoPuroDaAnotacao('<span style="color:red">x')).toBe('<span style="color:red">x'); // cor que não é #RRGGBB: abertura é texto
+    expect(textoPuroDaAnotacao('<b class="x">y')).toBe('<b class="x">y');
+    expect(textoPuroDaAnotacao('<img src=x onerror=alert(1)>')).toBe('<img src=x onerror=alert(1)>');
+    // ao gravar, os símbolos voltam escapados: no banco não fica nenhuma marca além das quatro
+    expect(normalizarAnotacao('<script>alert(1)</script>')).toBe('&lt;script&gt;alert(1)&lt;/script&gt;');
+  });
+
+  it('símbolos & < > : escapados no texto gravado, normais na leitura', () => {
+    expect(textoPuroDaAnotacao('a &lt; b &amp; c &gt; d')).toBe('a < b & c > d');
+    expect(escreverAnotacao([[simples('a < b & c > d')]])).toBe('a &lt; b &amp; c &gt; d');
+    expect(textoPuroDaAnotacao('A & B < C')).toBe('A & B < C'); // texto antigo, sem escape, lê igual
+    expect(normalizarAnotacao('A & B < C')).toBe('A &amp; B &lt; C');
+  });
+
+  it('marca de fechamento sem abertura é ignorada e marca aberta vale até o fim', () => {
+    expect(textoPuroDaAnotacao('a</b>b</span>c')).toBe('abc');
+    expect(lerAnotacao('<b>até o fim\nsegunda')).toEqual([[simples('até o fim', true)], [simples('segunda', true)]]);
+  });
+
+  it('escrever e ler dão a mesma coisa (ida e volta)', () => {
+    expect(escreverAnotacao(lerAnotacao(MARCADA))).toBe(MARCADA);
+    const paras = [[simples('a', true, '#1C4584'), simples('b', true, '#1C4584'), simples(' & c')], [], [simples('fim', false, '#E65100')]];
+    expect(lerAnotacao(escreverAnotacao(paras))).toEqual([
+      [simples('ab', true, '#1C4584'), simples(' & c')], [], [simples('fim', false, '#E65100')],
+    ]);
+  });
+
+  it('textoPuroDaAnotacao devolve o que se vê, e anotacaoTemFormato diz se há formato', () => {
+    expect(textoPuroDaAnotacao(MARCADA)).toBe('Atenção: prazo vermelho\nlinha 2');
+    expect(anotacaoTemFormato(lerAnotacao(MARCADA))).toBe(true);
+    expect(anotacaoTemFormato(lerAnotacao('só texto'))).toBe(false);
+    expect(anotacaoTemFormato(lerAnotacao('<b></b>vazio'))).toBe(false);
+    expect(anotacaoTemFormato(null)).toBe(false);
+  });
+
+  it('normalizarAnotacao tira linhas e espaços das pontas, também entre marcas', () => {
+    expect(normalizarAnotacao('<b> \n</b>\n  <b>Título</b>  \n\n')).toBe('<b>Título</b>');
+    expect(normalizarAnotacao('  <span style="color:#C62828"> x </span>  ')).toBe('<span style="color:#C62828">x</span>');
+    expect(normalizarAnotacao('<b>   </b>')).toBe('');
+  });
+
+  it('o limite conta só o texto visível e não parte uma marca ao meio', () => {
+    const longa = normalizarAnotacao(`<b>${'a'.repeat(LIMITE_ANOTACAO + 10)}</b>`);
+    expect(textoPuroDaAnotacao(longa)).toHaveLength(LIMITE_ANOTACAO);
+    expect(longa.startsWith('<b>') && longa.endsWith('</b>')).toBe(true);
+    // marcas não consomem o limite: cabem exatamente LIMITE caracteres visíveis formatados
+    const exata = `<b>${'a'.repeat(LIMITE_ANOTACAO)}</b>`;
+    expect(normalizarAnotacao(exata)).toBe(exata);
+    // cada quebra de linha conta como 1 caractere
+    const comQuebra = normalizarAnotacao(`${'a'.repeat(LIMITE_ANOTACAO - 2)}\n<b>bbb</b>`);
+    expect(textoPuroDaAnotacao(comQuebra)).toHaveLength(LIMITE_ANOTACAO);
+    expect(textoPuroDaAnotacao(comQuebra).endsWith('\nb')).toBe(true);
+    // se o corte cai logo depois da quebra, a linha em branco que sobraria no fim é descartada
+    const sobraQuebra = normalizarAnotacao(`${'a'.repeat(LIMITE_ANOTACAO - 1)}\n<b>bbb</b>`);
+    expect(textoPuroDaAnotacao(sobraQuebra)).toBe('a'.repeat(LIMITE_ANOTACAO - 1));
+  });
+});
+
+describe('quebrarRunsEmLinhas (anotação no PDF)', () => {
+  const medir = (t) => t.length; // 1 unidade por caractere
+  const simples = (texto, negrito = false, cor = null) => ({ texto, negrito, cor });
+
+  it('quebra em espaço mantendo o formato de cada pedaço', () => {
+    const paras = [[simples('um dois três', true), simples(' quatro', false, '#C62828')]];
+    expect(quebrarRunsEmLinhas(paras, 10, medir)).toEqual([
+      [simples('um dois', true)],
+      [simples('três', true)],
+      [simples('quatro', false, '#C62828')],
+    ]);
+  });
+
+  it('um pedaço formatado no meio da linha continua na mesma linha', () => {
+    const paras = [[simples('ver '), simples('urgente', true, '#C62828'), simples(' hoje')]];
+    expect(quebrarRunsEmLinhas(paras, 40, medir)).toEqual([
+      [simples('ver '), simples('urgente', true, '#C62828'), simples(' hoje')],
+    ]);
+  });
+
+  it('linha em branco digitada vira linha vazia, e espaço no começo da linha some', () => {
+    expect(quebrarRunsEmLinhas([[simples('a')], [], [simples('b')]], 10, medir)).toEqual([[simples('a')], [], [simples('b')]]);
+    expect(quebrarRunsEmLinhas([[simples('  oi')]], 10, medir)).toEqual([[simples('oi')]]);
+  });
+
+  it('palavra maior que a linha é cortada, e largura zero não trava', () => {
+    expect(quebrarRunsEmLinhas([[simples('abcdefghij')]], 4, medir)).toEqual([[simples('abcd')], [simples('efgh')], [simples('ij')]]);
+    expect(quebrarRunsEmLinhas([[simples('abcdefgh')]], 4, medir)).toEqual([[simples('abcd')], [simples('efgh')]]);
+    expect(quebrarRunsEmLinhas([[simples('ab cd')]], 0, medir).length).toBeGreaterThan(0);
+  });
+
+  it('negrito mede mais largo: o medidor recebe se o trecho é negrito', () => {
+    const medirBold = (t, negrito) => t.length * (negrito ? 2 : 1);
+    expect(quebrarRunsEmLinhas([[simples('aa bb', true)]], 5, medirBold)).toEqual([[simples('aa', true)], [simples('bb', true)]]);
+    expect(quebrarRunsEmLinhas([[simples('aa bb')]], 5, medirBold)).toEqual([[simples('aa bb')]]);
+  });
+
+  it('sem texto, nenhuma linha', () => {
+    expect(quebrarRunsEmLinhas([], 10, medir)).toEqual([]);
+    expect(quebrarRunsEmLinhas(null, 10, medir)).toEqual([]);
+  });
+});
+
+describe('anotação formatada no Excel', () => {
+  const simples = (texto, negrito = false, cor = null) => ({ texto, negrito, cor });
+
+  it('siRicoDoExcel monta um trecho por formato, com negrito, cor e o prefixo em negrito', () => {
+    const si = siRicoDoExcel([[simples('Atenção', true, '#C62828'), simples(' a < b')], [simples('fim')]], 'Anotações: ');
+    expect(si.startsWith('<si>') && si.endsWith('</si>')).toBe(true);
+    expect(si).toContain('<b/>');
+    expect(si).toContain('<color rgb="FFC62828"/>');
+    expect(si).toContain('Anotações: </t>');
+    expect(si).toContain('Atenção</t>');
+    expect(si).toContain('a &lt; b</t>'); // XML escapado
+    expect(si).toContain('<t xml:space="preserve">\n</t>'); // quebra entre parágrafos
+    expect((si.match(/<r>/g) || []).length).toBe(5);
+  });
+
+  it('aplicarTextoRicoNoXlsx troca a célula marcada dentro do zip', () => {
+    const arquivos = {
+      'xl/sharedStrings.xml': strToU8('<sst><si><t>Medição</t></si><si><t xml:space="preserve">@@ANOTACAO@@</t></si></sst>'),
+      'xl/workbook.xml': strToU8('<workbook/>'),
+    };
+    const si = siRicoDoExcel([[simples('olá', true)]]);
+    const novo = unzipSync(aplicarTextoRicoNoXlsx(zipSync(arquivos), '@@ANOTACAO@@', si, { unzipSync, zipSync, strFromU8, strToU8 }));
+    expect(strFromU8(novo['xl/sharedStrings.xml'])).toBe(`<sst><si><t>Medição</t></si>${si}</sst>`);
+    expect(strFromU8(novo['xl/workbook.xml'])).toBe('<workbook/>');
+  });
+
+  it('sem marcador ou sem tabela de textos, lança erro (quem chama exporta texto simples)', () => {
+    const f = { unzipSync, zipSync, strFromU8, strToU8 };
+    const semMarcador = zipSync({ 'xl/sharedStrings.xml': strToU8('<sst><si><t>x</t></si></sst>') });
+    expect(() => aplicarTextoRicoNoXlsx(semMarcador, '@@ANOTACAO@@', '<si/>', f)).toThrow();
+    expect(() => aplicarTextoRicoNoXlsx(zipSync({ 'a.xml': strToU8('<a/>') }), '@@ANOTACAO@@', '<si/>', f)).toThrow();
+  });
+
+  it('com planilha de verdade (xlsx-js-style): o arquivo continua abrindo e a célula traz o texto da anotação', () => {
+    const ws = XLSX.utils.aoa_to_sheet([['Título'], ['@@ANOTACAO_TESTE@@'], ['depois']]);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Medição');
+    const bytes = XLSX.write(wb, { bookType: 'xlsx', type: 'array', bookSST: true });
+    const si = siRicoDoExcel([[simples('Prazo', true, '#C62828'), simples(' curto')], [simples('segunda linha')]], 'Anotações: ');
+    const novo = aplicarTextoRicoNoXlsx(bytes, '@@ANOTACAO_TESTE@@', si, { unzipSync, zipSync, strFromU8, strToU8 });
+    const lido = XLSX.read(novo, { type: 'array' });
+    const aba = lido.Sheets['Medição'];
+    expect(aba.A2.v).toBe('Anotações: Prazo curto\nsegunda linha');
+    expect(aba.A1.v).toBe('Título');
+    expect(aba.A3.v).toBe('depois');
+  });
+});
+
 describe('visto por tarefa', () => {
   it('mergePercMedido relê o visto salvo e não inventa em quem não tem', () => {
     const base = buildItensMedicao(etapas, MES, opts);
@@ -770,5 +1195,123 @@ describe('chavePavimento', () => {
     expect(chavePavimento('garagem   elevada')).toBe(chavePavimento('Garagem Elevada'));
     expect(chavePavimento('   ')).toBe('—');
     expect(chavePavimento(undefined)).toBe('—');
+  });
+});
+
+describe('linhasPrevistoDefasado (linhas do modal de confirmação do Atualizar previsto)', () => {
+  it('um item por campo que divergiu, acumulado primeiro, com de (congelado) e para (cronograma hoje)', () => {
+    const r = linhasPrevistoDefasado({ acumulado: { congelado: 28.24, atual: 27.6 }, mes: { congelado: 5.17, atual: 4.53 } });
+    expect(r).toEqual([
+      { chave: 'acumulado', rotulo: 'Previsto acumulado', de: 28.24, para: 27.6 },
+      { chave: 'mes', rotulo: 'Previsto do mês', de: 5.17, para: 4.53 },
+    ]);
+  });
+
+  it('só o campo que mudou entra', () => {
+    expect(linhasPrevistoDefasado({ acumulado: null, mes: { congelado: 5.17, atual: 4.53 } }).map(l => l.chave)).toEqual(['mes']);
+    expect(linhasPrevistoDefasado({ acumulado: { congelado: 1, atual: 2 }, mes: null }).map(l => l.chave)).toEqual(['acumulado']);
+  });
+
+  it('sem diferença (null de previstoDefasado) não tem linha', () => {
+    expect(linhasPrevistoDefasado(null)).toEqual([]);
+    expect(linhasPrevistoDefasado(undefined)).toEqual([]);
+  });
+
+  it('parte de previstoDefasado: o que o aviso mostra é o que o modal lista', () => {
+    const aberta = { status: 'rascunho', perc_previsto: 5.17, perc_previsto_acumulado: 28.24 };
+    const r = linhasPrevistoDefasado(previstoDefasado(aberta, { percPrevisto: 4.53, percPrevistoAcumulado: 27.6 }));
+    expect(r.map(l => [l.de, l.para])).toEqual([[28.24, 27.6], [5.17, 4.53]]);
+  });
+});
+
+describe('ehDuploCliqueNaLinha (duplo clique na tarefa da Medição abre a Lista)', () => {
+  // Elementos falsos (o vitest roda em node, sem DOM): `controle` é o que `closest` devolve para o alvo.
+  const linhaCom = (...filhos) => ({ contains: (el) => filhos.includes(el) });
+  const el = (controle = null) => ({ nodeType: 1, closest: () => controle });
+
+  it('clique comum no texto ou nas células da linha vale', () => {
+    const alvo = el();
+    expect(ehDuploCliqueNaLinha({ alvo, linha: linhaCom(alvo) })).toBe(true);
+  });
+
+  it('clique no campo do % medido, no check, no + ou em qualquer controle da linha não vale', () => {
+    const controle = el();
+    const alvo = el(controle);
+    expect(ehDuploCliqueNaLinha({ alvo, linha: linhaCom(alvo, controle) })).toBe(false);
+  });
+
+  it('a célula marcada data-sem-duplo-clique (o % ao lado do campo) também não vale', () => {
+    const celula = el();
+    const alvo = el(celula);
+    expect(ehDuploCliqueNaLinha({ alvo, linha: linhaCom(alvo, celula) })).toBe(false);
+  });
+
+  it('clique fora da linha no DOM (janela da observação, por portal) não vale', () => {
+    const alvo = el();
+    expect(ehDuploCliqueNaLinha({ alvo, linha: linhaCom() })).toBe(false);
+  });
+
+  it('controle que envolve a tabela inteira (acima da linha) não tira o valor do clique', () => {
+    const acimaDaLinha = el();
+    const alvo = el(acimaDaLinha);
+    expect(ehDuploCliqueNaLinha({ alvo, linha: linhaCom(alvo) })).toBe(true);
+  });
+
+  it('nó de texto usa o elemento pai; sem alvo ou sem linha não vale', () => {
+    const pai = el();
+    const texto = { nodeType: 3, parentElement: pai };
+    expect(ehDuploCliqueNaLinha({ alvo: texto, linha: linhaCom(pai) })).toBe(true);
+    expect(ehDuploCliqueNaLinha({ alvo: null, linha: linhaCom() })).toBe(false);
+    expect(ehDuploCliqueNaLinha({ alvo: pai, linha: null })).toBe(false);
+  });
+});
+
+describe('memória da Medição entre trocas de aba', () => {
+  it('só devolve a memória da mesma obra', () => {
+    const memoria = { obraId: 'A', busca: 'viaplus', pavimento: 'Subsolo' };
+    expect(lerMemoriaMedicao(memoria, 'A')).toBe(memoria);
+    expect(lerMemoriaMedicao(memoria, 'B')).toBeNull();
+    expect(lerMemoriaMedicao(memoria, null)).toBeNull();
+    expect(lerMemoriaMedicao({}, 'A')).toBeNull();
+    expect(lerMemoriaMedicao(undefined, 'A')).toBeNull();
+  });
+
+  it('gravar guarda o estado com o id da obra e mantém a mesma referência do objeto', () => {
+    const memoria = {};
+    gravarMemoriaMedicao(memoria, 'A', { busca: 'x', mesRefKey: '2026-10' });
+    expect(memoria).toEqual({ obraId: 'A', busca: 'x', mesRefKey: '2026-10' });
+    expect(lerMemoriaMedicao(memoria, 'A').mesRefKey).toBe('2026-10');
+  });
+
+  it('gravar outra obra substitui tudo: nada da obra anterior sobra', () => {
+    const memoria = {};
+    gravarMemoriaMedicao(memoria, 'A', { busca: 'x', pavimento: 'Subsolo', filtrosColuna: { dur: {} } });
+    gravarMemoriaMedicao(memoria, 'B', { busca: 'y' });
+    expect(memoria).toEqual({ obraId: 'B', busca: 'y' });
+    expect(lerMemoriaMedicao(memoria, 'A')).toBeNull();
+  });
+
+  it('sem objeto ou sem obra não faz nada nem quebra', () => {
+    expect(() => gravarMemoriaMedicao(undefined, 'A', { busca: 'x' })).not.toThrow();
+    const memoria = { obraId: 'A', busca: 'x' };
+    gravarMemoriaMedicao(memoria, null, { busca: 'y' });
+    expect(memoria).toEqual({ obraId: 'A', busca: 'x' });
+  });
+});
+
+describe('escolherMesDaMedicao (mês com que a Medição abre)', () => {
+  const months = [{ key: '2026-09' }, { key: '2026-10' }, { key: '2026-11' }];
+
+  it('o mês lembrado (a pessoa estava nele) ganha de todos', () => {
+    expect(escolherMesDaMedicao({ lembrado: '2026-09', salvo: '2026-10', months, padrao: '2026-11' })).toBe('2026-09');
+  });
+
+  it('lembrado que não existe mais no cronograma cai no salvo no navegador', () => {
+    expect(escolherMesDaMedicao({ lembrado: '2025-01', salvo: '2026-10', months, padrao: '2026-11' })).toBe('2026-10');
+  });
+
+  it('sem lembrado nem salvo válido, usa o padrão', () => {
+    expect(escolherMesDaMedicao({ lembrado: undefined, salvo: null, months, padrao: '2026-11' })).toBe('2026-11');
+    expect(escolherMesDaMedicao({ lembrado: null, salvo: '2020-01', months, padrao: '2026-11' })).toBe('2026-11');
   });
 });

@@ -5,13 +5,16 @@ import { MODULO_ABAS } from '../../../config/modulos';
 import { Icon } from '../../../components/Icons';
 import { T, card, btn } from './tokens';
 import { efetivoService } from './efetivo.service';
-import { mesFechado, mesesApropriaveis, mesesComApropriacao, mesesDaObra, rotuloObra } from './efetivoStore';
+import { mesFechado, periodosDaAba, mesesDaObra, rotuloObra } from './efetivoStore';
 import { PrevistoTab } from './PrevistoTab';
 import { ApropriacaoTab } from './ApropriacaoTab';
 import { AnaliseTab } from './AnaliseTab';
 import { PainelTab } from './PainelTab';
 import { MesesApropriacaoModal } from './MesesApropriacaoModal';
 import { CampoData } from './CampoData';
+
+// Cabeçalho próprio da casca mobile do Sistema Completo (carrega só nela; o desktop nunca baixa este arquivo).
+const MaoDeObraCabecalhoMobile = React.lazy(() => import('../../mobile/full/maoDeObra/MaoDeObraCabecalhoMobile').then((m) => ({ default: m.MaoDeObraCabecalhoMobile })));
 
 const MOD = 'mao-de-obra';
 const mesAtualAbs = () => { const d = new Date(); return d.getFullYear() * 12 + d.getMonth(); };
@@ -21,7 +24,10 @@ const selStyle = { font: 'inherit', fontSize: 13, fontWeight: 600, color: T.text
 // Mão de Obra > Efetivo. `obras` já vem filtrada por permissão (obrasVisiveis do App). Quem
 // guarda a obra escolhida é o App (vira a URL /mao-de-obra/efetivo/:obraId); aqui só se pede a
 // troca por onTrocarObra.
-export function MaoDeObraEfetivo({ obras = [], obraId, onTrocarObra, userProfile }) {
+// `layoutMobileCompleto`: casca mobile do Sistema Completo (App.jsx). Só troca a APRESENTAÇÃO (cabeçalho e as quatro abas
+// ganham versão em cartões, em modules/mobile/full/maoDeObra); carga, estado, regras e gravação são os mesmos.
+export function MaoDeObraEfetivo({ obras = [], obraId, onTrocarObra, userProfile, layoutMobileCompleto = false }) {
+  const modoMobile = layoutMobileCompleto;
   const toastApp = useToast();
   const toast = React.useCallback((m) => toastApp(m), [toastApp]);
   const erro = React.useCallback((m) => toastApp(m, { tone: 'danger', icon: 'alert', duration: 5000 }), [toastApp]);
@@ -79,20 +85,18 @@ export function MaoDeObraEfetivo({ obras = [], obraId, onTrocarObra, userProfile
     return <div style={{ padding: '48px 16px', textAlign: 'center', color: T.texto2, fontSize: 14 }}>Você não tem nenhuma aba de Mão de Obra liberada. Fale com o administrador.</div>;
   }
 
-  // A lista de períodos é menor em duas abas. Na Apropriação: só o mês atual, os que já têm
-  // apropriação e os que um admin habilitou. Na Análise: só os meses com apropriação lançada
-  // (é o único efetivo que ela conta). O Previsto segue com todos os meses da obra. O mês dessas
-  // duas abas é derivado (não mexe em mesAbsSel): fora da lista, vale o atual ou o último.
+  // A lista de períodos não traz todos os meses da obra (ver periodosDaAba). Na Apropriação: só o
+  // mês atual, os que já têm apropriação e os que um admin habilitou. No Previsto e na Análise: só
+  // os meses com apropriação lançada (é o único efetivo que elas contam). O mês das três abas é
+  // derivado (não mexe em mesAbsSel): fora da lista, vale o atual ou o último.
   const ehAdmin = isAdmin(userProfile);
   const naApropriacao = abaAtual === 'apropriacao';
   const naAnalise = abaAtual === 'analise';
+  const noPrevisto = abaAtual === 'previsto';
   // O Painel olha todas as obras de uma vez e tem o próprio seletor de mês: o cabeçalho não mostra
   // a obra nem o período, e a falha ao carregar a obra aberta não o atrapalha.
   const noPainel = abaAtual === 'painel';
-  const listaPeriodo = !s ? meses
-    : naApropriacao ? mesesApropriaveis(s, meses, mesAtualAbs())
-    : naAnalise ? mesesComApropriacao(s, meses)
-    : meses;
+  const listaPeriodo = !s ? meses : periodosDaAba(abaAtual, s, meses, mesAtualAbs());
   const mesListado = listaPeriodo.find((m) => m.abs === mesAbsSel) ?? listaPeriodo.find((m) => m.abs === mesAtualAbs()) ?? listaPeriodo[listaPeriodo.length - 1];
 
   const cabecalho = (
@@ -110,14 +114,16 @@ export function MaoDeObraEfetivo({ obras = [], obraId, onTrocarObra, userProfile
             </label>
             <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: T.texto2 }}>Período
               <select value={mesListado?.abs ?? ''} disabled={!listaPeriodo.length} onChange={(e) => setMesAbsSel(+e.target.value)} style={selStyle}>
-                {s && !listaPeriodo.length && <option value="">{naAnalise ? 'Sem apropriação lançada' : 'Sem períodos'}</option>}
+                {s && !listaPeriodo.length && <option value="">{naAnalise || noPrevisto ? 'Sem apropriação lançada' : 'Sem períodos'}</option>}
                 {listaPeriodo.map((m) => <option key={m.abs} value={m.abs}>{m.label.replace('/', '/20')}</option>)}
               </select>
             </label>
           </>
         )}
         {ehAdmin && naApropriacao && s && meses.length > 0 && (
-          <button type="button" style={{ ...btn, padding: '8px 12px' }} onClick={() => setModalMeses(true)}>
+          // Mesma altura do seletor de Período e da barra de abas ao lado (34px): com o padding do
+          // btn ele ficava com 37px e saía desalinhado.
+          <button type="button" style={{ ...btn, height: 34, padding: '0 12px', boxSizing: 'border-box' }} onClick={() => setModalMeses(true)}>
             <Icon name="calendar" size={15} stroke={2.2} />Gerenciar meses
           </button>
         )}
@@ -137,7 +143,7 @@ export function MaoDeObraEfetivo({ obras = [], obraId, onTrocarObra, userProfile
 
   let corpo;
   if (noPainel) {
-    corpo = <PainelTab obras={obras} mesAtualAbs={mesAtualAbs()} />;
+    corpo = <PainelTab obras={obras} mesAtualAbs={mesAtualAbs()} layoutMobileCompleto={modoMobile} />;
   } else if (falha) {
     corpo = (
       <div style={{ ...card, padding: 24, display: 'flex', flexDirection: 'column', gap: 12, alignItems: 'flex-start' }}>
@@ -181,10 +187,11 @@ export function MaoDeObraEfetivo({ obras = [], obraId, onTrocarObra, userProfile
       </div>
     );
   } else {
-    // Análise sem nenhum mês lançado: o gráfico de projeção ainda precisa de um mês de referência,
-    // então vale o atual dentro da obra (a lista do seletor fica vazia e avisa).
+    // Previsto ou Análise sem nenhum mês lançado: a tela ainda precisa de um mês de referência (a
+    // projeção, os meses restantes), então vale o atual dentro da obra (a lista do seletor fica
+    // vazia e avisa).
     const mesAtualNaObra = meses.find((m) => m.abs === Math.min(Math.max(mesAtualAbs(), meses[0].abs), meses[meses.length - 1].abs));
-    const mesSel = (naApropriacao || naAnalise ? mesListado : meses.find((m) => m.abs === mesAbsSel)) ?? (naAnalise ? mesAtualNaObra : meses[0]);
+    const mesSel = mesListado ?? mesAtualNaObra;
     const fechado = naApropriacao && mesFechado(s, mesSel);
     const ctx = {
       s, setS, mesSel, setMesSel: (m) => setMesAbsSel(m.abs), meses, toast, erro, recarregar, userProfile,
@@ -194,6 +201,7 @@ export function MaoDeObraEfetivo({ obras = [], obraId, onTrocarObra, userProfile
       obraNome: obras.find((o) => o.id === obraValida)?.nome ?? '',
       somenteLeitura: abaSomenteLeitura(userProfile, MOD, abaAtual) || fechado,
       mesFechado: fechado,
+      layoutMobileCompleto: modoMobile,
     };
     if (abaAtual === 'previsto') corpo = <PrevistoTab {...ctx} />;
     else if (abaAtual === 'apropriacao') corpo = <ApropriacaoTab {...ctx} />;
@@ -201,8 +209,18 @@ export function MaoDeObraEfetivo({ obras = [], obraId, onTrocarObra, userProfile
   }
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 20, fontFamily: T.fonte, color: T.texto }}>
-      {cabecalho}
+    <div className={modoMobile ? 'mfs-mo' : undefined} style={{ display: 'flex', flexDirection: 'column', gap: modoMobile ? 10 : 20, fontFamily: T.fonte, color: T.texto }}>
+      {modoMobile ? (
+        <React.Suspense fallback={null}>
+          <MaoDeObraCabecalhoMobile
+            mostrarObraEPeriodo={!noPainel} obras={obras} obraId={obraValida ?? ''} onTrocarObra={onTrocarObra}
+            listaPeriodo={listaPeriodo} mesAbs={mesListado?.abs ?? ''} onMes={setMesAbsSel} carregado={!!s}
+            semPeriodoTexto={naAnalise ? 'Sem apropriação lançada' : 'Sem períodos'}
+            abas={abasLiberadas} abaAtual={abaAtual} onAba={setAba}
+            onGerenciarMeses={ehAdmin && naApropriacao && s && meses.length > 0 ? () => setModalMeses(true) : null}
+          />
+        </React.Suspense>
+      ) : cabecalho}
       {corpo}
       {modalMeses && s && (
         <MesesApropriacaoModal s={s} meses={meses} mesAtualAbs={mesAtualAbs()} recarregar={recarregar} toast={toast} erro={erro}

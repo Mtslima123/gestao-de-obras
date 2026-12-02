@@ -358,6 +358,331 @@ export function computeResumo({ monthlyTotals, mesRefKey, valorMedidoMes = 0 }) 
   };
 }
 
+// Previsto do mês e previsto acumulado de um RECORTE da tela (pavimento, busca, filtros de coluna). O executado
+// do mês já segue o recorte (sai dos itens filtrados), então o previsto precisa seguir também, senão a
+// comparação entre os dois não faz sentido. `previstoMes` e `previstoAcumulado` são os da obra inteira
+// (congelados na abertura); `valorPrevistoRecorte` é o previsto dos itens do recorte (sem os "fora do mês") e
+// `valorTotalBase` o previsto de todos os itens do mês.
+//  - mês: a fatia do recorte no previsto do mês (a mesma conta do "Peso" total da tabela);
+//  - acumulado: o que vinha até o mês anterior continua da obra inteira (não há como separar por recorte) e só a
+//    parte do mês troca pela filtrada. Assim "executado acumulado - previsto acumulado" fica igual ao do mês.
+// Sem recorte (fatia 1) devolve os valores como vieram, sem passar por conta de ponto flutuante.
+export function previstoDoRecorte({ previstoMes, previstoAcumulado, valorPrevistoRecorte, valorTotalBase }) {
+  const fatia = valorTotalBase > 0 ? valorPrevistoRecorte / valorTotalBase : 1;
+  if (fatia === 1) return { mes: previstoMes, acumulado: previstoAcumulado };
+  const mes = previstoMes * fatia;
+  return { mes, acumulado: previstoAcumulado - previstoMes + mes };
+}
+
+// Previsto (mês e acumulado) congelado na abertura x o que o cronograma indica hoje. Só vale pra
+// medição ABERTA: numa fechada/aprovada o previsto é parte do documento fechado e só muda pelo
+// Reabrir. Devolve null quando não há o que oferecer (sem registro, não é rascunho, nada
+// congelado nesse campo, ou a diferença nem aparece nos 2 decimais da tela); senão
+// { acumulado, mes } com { congelado, atual } em cada campo que mudou (o outro fica null).
+// `aoVivo` = { percPrevisto, percPrevistoAcumulado }; percPrevisto null = ainda não dá pra
+// comparar o mês (lista de itens ainda carregando), então só o acumulado conta.
+export function previstoDefasado(registro, aoVivo, tolerancia = 0.005) {
+  if (!registro || registro.status !== 'rascunho' || !aoVivo) return null;
+  const mudou = (congelado, atual) => {
+    if (congelado == null || atual == null) return null;
+    const c = Number(congelado);
+    const a = Number(atual);
+    return Math.abs(c - a) >= tolerancia ? { congelado: c, atual: a } : null;
+  };
+  const acumulado = mudou(registro.perc_previsto_acumulado, aoVivo.percPrevistoAcumulado);
+  const mes = mudou(registro.perc_previsto, aoVivo.percPrevisto);
+  return acumulado || mes ? { acumulado, mes } : null;
+}
+
+// Linhas do modal de confirmação do "Atualizar previsto": uma por campo que divergiu, na mesma ordem do
+// aviso da tela (acumulado primeiro). `de` é o que está congelado hoje e `para` o que o cronograma indica
+// agora, que é o que a confirmação vai gravar. Parte do resultado de previstoDefasado, então o modal e o
+// aviso laranja nunca contam histórias diferentes.
+export function linhasPrevistoDefasado(defasado) {
+  if (!defasado) return [];
+  return [
+    defasado.acumulado && { chave: 'acumulado', rotulo: 'Previsto acumulado', de: defasado.acumulado.congelado, para: defasado.acumulado.atual },
+    defasado.mes && { chave: 'mes', rotulo: 'Previsto do mês', de: defasado.mes.congelado, para: defasado.mes.atual },
+  ].filter(Boolean);
+}
+
+// Duplo clique numa linha de tarefa da Medição leva à Lista, mas só quando o clique foi "no resto da
+// linha": controles (campo do % medido, check, botão de observação, remover...) e a célula inteira do %
+// medido (marcada com data-sem-duplo-clique) ficam de fora, senão editar o % ou clicar rápido no check
+// trocaria de aba. Também ignora o clique que NÃO está dentro da linha no DOM: a janela da observação é
+// renderizada por portal dentro do <td>, e o evento sintético do React sobe pela árvore de componentes
+// até a <tr> mesmo vindo de fora dela (duplo clique para selecionar uma palavra do texto navegaria).
+// Recebe os elementos por parâmetro para testar sem DOM.
+const SELETOR_CONTROLE_DA_LINHA = 'input, button, select, textarea, a, label, [data-sem-duplo-clique]';
+export function ehDuploCliqueNaLinha({ alvo, linha }) {
+  const el = alvo && alvo.nodeType === 3 ? alvo.parentElement : alvo;
+  if (!el || !linha) return false;
+  if (typeof linha.contains === 'function' && !linha.contains(el)) return false;
+  const controle = typeof el.closest === 'function' ? el.closest(SELETOR_CONTROLE_DA_LINHA) : null;
+  // `closest` sobe além da linha; um <label>/<a> que envolvesse a tabela inteira não pode valer como controle.
+  if (controle && (typeof linha.contains !== 'function' || linha.contains(controle))) return false;
+  return true;
+}
+
+// Memória da tela da Medição entre trocas de aba (busca, pavimento, filtros de coluna, estrutura e mês).
+// Fica num objeto guardado acima do componente (CronogramaFull, que não desmonta ao trocar de aba) e some
+// sozinha ao recarregar a página. Leva o id da obra: só vale para ela, então trocar de obra começa limpo.
+export function lerMemoriaMedicao(memoria, obraId) {
+  return memoria && obraId && memoria.obraId === obraId ? memoria : null;
+}
+// Grava SUBSTITUINDO tudo (o objeto é o mesmo, para a referência guardada no CronogramaFull continuar
+// valendo): chave que o estado novo não traz some, em vez de sobrar da obra anterior.
+export function gravarMemoriaMedicao(memoria, obraId, estado) {
+  if (!memoria || !obraId) return;
+  Object.keys(memoria).forEach(k => { delete memoria[k]; });
+  Object.assign(memoria, estado, { obraId });
+}
+
+// Mês com que a Medição nasce: o que a pessoa estava vendo (memória), se ainda existe no cronograma; senão
+// o último escolhido no navegador (localStorage); senão o padrão (mês atual ou o último do cronograma).
+export function escolherMesDaMedicao({ lembrado, salvo, months, padrao }) {
+  const existe = (k) => !!k && months.some(m => m.key === k);
+  if (existe(lembrado)) return lembrado;
+  if (existe(salvo)) return salvo;
+  return padrao;
+}
+
+// Anotação livre da medição (medicoes_mensais.anotacoes): um texto por obra + mês, além da
+// observação de cada tarefa. Só se edita com a medição aberta.
+// O limite conta só o texto que se vê (as marcas de negrito e cor não entram).
+export const LIMITE_ANOTACAO = 4000;
+
+// Cores do texto da anotação. `padrao` é a cor normal do campo (sem marca nenhuma no texto gravado);
+// as demais são as únicas cores aceitas ao ler. Todas legíveis no PDF (fundo branco).
+export const PALETA_ANOTACAO = [
+  { id: 'padrao', nome: 'Padrão', hex: null },
+  { id: 'vermelho', nome: 'Vermelho', hex: '#C62828' },
+  { id: 'azul', nome: 'Azul', hex: '#1C4584' },
+  { id: 'verde', nome: 'Verde', hex: '#2E7D32' },
+  { id: 'laranja', nome: 'Laranja', hex: '#E65100' },
+];
+const CORES_ANOTACAO = new Set(PALETA_ANOTACAO.filter(c => c.hex).map(c => c.hex));
+
+// Formato gravado: texto com só quatro marcas, `<b>…</b>` e `<span style="color:#RRGGBB">…</span>`, e
+// `&amp; &lt; &gt;` para esses três símbolos; a quebra de linha é `\n`. Texto simples de antes lê igual.
+// A leitura é feita por este interpretador (nunca vira HTML na tela): marca que não for uma dessas
+// quatro, e cor fora da paleta, são tratadas como texto comum ou como cor padrão.
+const MARCA_ANOTACAO = /<b>|<\/b>|<span style="color:(#[0-9A-Fa-f]{6})">|<\/span>|&amp;|&lt;|&gt;|\n/g;
+const ENTIDADES_ANOTACAO = { '&amp;': '&', '&lt;': '<', '&gt;': '>' };
+
+// Junta trechos vizinhos de mesmo formato e descarta os vazios.
+function compactarTrechos(trechos) {
+  const saida = [];
+  trechos.forEach(t => {
+    if (!t.texto) return;
+    const ult = saida[saida.length - 1];
+    if (ult && ult.negrito === t.negrito && ult.cor === t.cor) ult.texto += t.texto;
+    else saida.push({ texto: t.texto, negrito: t.negrito, cor: t.cor });
+  });
+  return saida;
+}
+
+// Texto gravado -> parágrafos, cada um uma lista de trechos { texto, negrito, cor }. Parágrafo vazio
+// (linha em branco) é lista vazia. Marca de fechamento sem abertura é ignorada; marca aberta e não
+// fechada vale até o fim do texto.
+export function lerAnotacao(texto) {
+  const s = String(texto ?? '').replace(/\r\n?/g, '\n');
+  const paragrafos = [[]];
+  let negrito = 0;
+  const cores = []; // pilha de <span>: cor da paleta, ou null (cor fora da paleta = padrão)
+  const poe = (t) => {
+    if (t) paragrafos[paragrafos.length - 1].push({ texto: t, negrito: negrito > 0, cor: cores.length ? cores[cores.length - 1] : null });
+  };
+  let fim = 0;
+  MARCA_ANOTACAO.lastIndex = 0;
+  for (let m = MARCA_ANOTACAO.exec(s); m; m = MARCA_ANOTACAO.exec(s)) {
+    poe(s.slice(fim, m.index));
+    fim = m.index + m[0].length;
+    const marca = m[0];
+    if (marca === '\n') paragrafos.push([]);
+    else if (marca === '<b>') negrito += 1;
+    else if (marca === '</b>') negrito = Math.max(0, negrito - 1);
+    else if (marca === '</span>') cores.pop();
+    else if (marca.startsWith('<span')) { const hex = m[1].toUpperCase(); cores.push(CORES_ANOTACAO.has(hex) ? hex : null); }
+    else poe(ENTIDADES_ANOTACAO[marca]);
+  }
+  poe(s.slice(fim));
+  return paragrafos.map(compactarTrechos);
+}
+
+const escaparAnotacao = (t) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+// Parágrafos -> texto gravado. Cada trecho leva as suas próprias marcas (o que lerAnotacao devolve volta
+// igual): negrito por fora, cor por dentro.
+export function escreverAnotacao(paragrafos) {
+  return (paragrafos || []).map(p => compactarTrechos(p).map(t => {
+    let x = escaparAnotacao(t.texto);
+    if (t.cor && CORES_ANOTACAO.has(String(t.cor).toUpperCase())) x = `<span style="color:${String(t.cor).toUpperCase()}">${x}</span>`;
+    if (t.negrito) x = `<b>${x}</b>`;
+    return x;
+  }).join('')).join('\n');
+}
+
+// O que a pessoa vê, sem marcas: para a dica do botão, a contagem de caracteres e a altura da linha
+// do Excel.
+export function textoPuroDaAnotacao(texto) {
+  return lerAnotacao(texto).map(p => p.map(t => t.texto).join('')).join('\n');
+}
+
+// Algum trecho tem negrito ou cor? (sem isso, a exportação segue o caminho de texto simples)
+export function anotacaoTemFormato(paragrafos) {
+  return (paragrafos || []).some(p => p.some(t => t.negrito || t.cor));
+}
+
+// Texto como vai pro banco: quebras de linha unificadas (o Windows manda \r\n), sem espaço ou linha
+// sobrando nas pontas e dentro do limite de caracteres visíveis, sem partir uma marca ao meio. Vazio =
+// sem anotação. Texto simples sai como entrou (só `& < >` viram `&amp; &lt; &gt;`).
+export function normalizarAnotacao(texto) {
+  // Pontas: tira linhas em branco e espaço do começo e do fim (o espaço no meio fica como a pessoa pôs).
+  const aparar = (paras) => {
+    const vazio = (p) => p.every(t => !t.texto.trim());
+    while (paras.length && vazio(paras[0])) paras.shift();
+    while (paras.length && vazio(paras[paras.length - 1])) paras.pop();
+    if (!paras.length) return paras;
+    const primeiro = paras[0];
+    while (primeiro.length) {
+      const ini = primeiro[0].texto.trimStart();
+      if (ini) { primeiro[0].texto = ini; break; }
+      primeiro.shift();
+    }
+    const ultimo = paras[paras.length - 1];
+    while (ultimo.length) {
+      const fimT = ultimo[ultimo.length - 1].texto.trimEnd();
+      if (fimT) { ultimo[ultimo.length - 1].texto = fimT; break; }
+      ultimo.pop();
+    }
+    return paras;
+  };
+  const paras = aparar(lerAnotacao(texto).map(p => p.map(t => ({ ...t }))));
+  // Limite: cada quebra de linha conta como 1 caractere, como no texto simples.
+  let restante = LIMITE_ANOTACAO;
+  const cortadas = [];
+  for (let i = 0; i < paras.length; i += 1) {
+    if (i > 0) { restante -= 1; if (restante < 0) break; }
+    const p = [];
+    for (const t of paras[i]) {
+      if (restante <= 0) break;
+      const texto = t.texto.slice(0, restante);
+      restante -= texto.length;
+      p.push({ ...t, texto });
+    }
+    cortadas.push(p);
+  }
+  // O corte pode deixar linha em branco ou espaço sobrando no fim.
+  return escreverAnotacao(aparar(cortadas));
+}
+
+// Quebra a anotação em linhas que cabem em `larguraMax` (mesma unidade que devolve `medir`), para o
+// PDF: cada linha é uma lista de trechos { texto, negrito, cor }. `medir(texto, negrito)` dá a largura de
+// um pedaço de texto (no PDF, a do jsPDF com a fonte normal ou negrito). Respeita as quebras de linha
+// digitadas (linha em branco vira linha vazia), quebra em espaço quando dá e corta palavra maior que a linha.
+export function quebrarRunsEmLinhas(paragrafos, larguraMax, medir) {
+  const limite = Math.max(0, larguraMax);
+  const linhas = [];
+  (paragrafos || []).forEach(p => {
+    let linha = [];
+    let largura = 0;
+    const fechar = () => {
+      while (linha.length && !linha[linha.length - 1].texto.trim()) linha.pop(); // espaço no fim da linha não conta
+      linhas.push(compactarTrechos(linha));
+      linha = [];
+      largura = 0;
+    };
+    p.forEach(t => {
+      t.texto.split(/(\s+)/).filter(Boolean).forEach(pedaco => {
+        const espaco = /^\s+$/.test(pedaco);
+        const base = { negrito: t.negrito, cor: t.cor };
+        if (espaco) {
+          if (linha.length) { linha.push({ ...base, texto: pedaco }); largura += medir(pedaco, t.negrito); }
+          return; // espaço no começo da linha some
+        }
+        let resto = pedaco;
+        while (resto) {
+          const w = medir(resto, t.negrito);
+          if (largura + w <= limite || (!linha.length && limite <= 0)) { linha.push({ ...base, texto: resto }); largura += w; resto = ''; break; }
+          if (linha.length) { fechar(); continue; } // não coube: recomeça numa linha nova
+          // palavra maior que a linha inteira: corta no último caractere que cabe (no mínimo 1)
+          let n = 1;
+          while (n < resto.length && medir(resto.slice(0, n + 1), t.negrito) <= limite) n += 1;
+          linha.push({ ...base, texto: resto.slice(0, n) });
+          largura += medir(resto.slice(0, n), t.negrito);
+          resto = resto.slice(n);
+          fechar();
+        }
+      });
+    });
+    fechar(); // fecha o parágrafo (vazio = linha em branco)
+  });
+  return linhas;
+}
+
+// Texto formatado do Excel para a anotação: o `<si>` da tabela de textos compartilhados do .xlsx, com
+// um trecho (`<r>`) por pedaço de formato. `prefixo` entra em negrito antes do texto ("Anotações: ").
+// Quebra de linha vira \n dentro do trecho (a célula precisa de quebra automática). O Excel aceita as
+// propriedades do trecho em qualquer ordem.
+export function siRicoDoExcel(paragrafos, prefixo = '') {
+  const xml = (t) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const trecho = (texto, negrito, cor) => (
+    `<r><rPr>${negrito ? '<b/>' : ''}<sz val="10"/>${cor ? `<color rgb="FF${cor.replace('#', '').toUpperCase()}"/>` : ''}<rFont val="Calibri"/></rPr>`
+    + `<t xml:space="preserve">${xml(texto)}</t></r>`
+  );
+  const partes = [];
+  if (prefixo) partes.push(trecho(prefixo, true, null));
+  (paragrafos || []).forEach((p, i) => {
+    if (i > 0) partes.push(trecho('\n', false, null));
+    compactarTrechos(p).forEach(t => partes.push(trecho(t.texto, t.negrito, t.cor)));
+  });
+  return `<si>${partes.join('')}</si>`;
+}
+
+// Troca, dentro de um .xlsx já gerado (zip), a célula que leva `marcador` pelo texto formatado
+// `siXml`. O .xlsx precisa ter sido escrito com tabela de textos compartilhados (bookSST). `fflate` é
+// recebido de fora ({ unzipSync, zipSync, strFromU8, strToU8 }) para esta função não carregar a
+// biblioteca. Devolve os bytes do novo arquivo; se não achar o marcador, lança erro (quem chama
+// exporta o texto simples).
+export function aplicarTextoRicoNoXlsx(bytes, marcador, siXml, fflate) {
+  const { unzipSync, zipSync, strFromU8, strToU8 } = fflate;
+  const arquivos = unzipSync(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+  const caminho = 'xl/sharedStrings.xml';
+  if (!arquivos[caminho]) throw new Error('xlsx sem tabela de textos compartilhados');
+  const xml = strFromU8(arquivos[caminho]);
+  const alvo = new RegExp(`<si><t(?: xml:space="preserve")?>${marcador.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}</t></si>`);
+  if (!alvo.test(xml)) throw new Error('marcador da anotação não encontrado');
+  arquivos[caminho] = strToU8(xml.replace(alvo, () => siXml));
+  return zipSync(arquivos);
+}
+
+// Quebra a anotação em linhas de no máximo `colunas` caracteres, respeitando as quebras que a
+// pessoa digitou e quebrando em espaço quando dá (palavra maior que a linha é cortada). Serve pra
+// estimar a altura da linha mesclada do Excel, onde o texto quebra sozinho; no PDF quem quebra é o
+// jsPDF (splitTextToSize). Sem texto, nenhuma linha.
+export function linhasDaAnotacao(texto, colunas) {
+  const largura = Math.max(1, Math.floor(colunas) || 1);
+  const limpo = String(texto ?? '').replace(/\r\n?/g, '\n');
+  if (!limpo.trim()) return [];
+  const saida = [];
+  limpo.split('\n').forEach(paragrafo => {
+    let linha = '';
+    paragrafo.split(/\s+/).filter(Boolean).forEach(inteira => {
+      let palavra = inteira;
+      while (palavra.length > largura) {
+        if (linha) { saida.push(linha); linha = ''; }
+        saida.push(palavra.slice(0, largura));
+        palavra = palavra.slice(largura);
+      }
+      const prox = linha ? `${linha} ${palavra}` : palavra;
+      if (prox.length > largura) { saida.push(linha); linha = palavra; } else linha = prox;
+    });
+    saida.push(linha); // parágrafo vazio vira linha em branco (a pessoa deixou uma linha livre)
+  });
+  return saida;
+}
+
 // Bloqueia o fechamento se algum item tiver %medido acima do %executado da tarefa. Tarefa
 // atravessando o mês (início e término em meses diferentes) NÃO bloqueia mais aqui — fechar
 // o mês salva o que foi medido até ali, mesmo com o cronograma da tarefa se estendendo pro
@@ -375,6 +700,50 @@ export function validarFechamento(itens) {
 export function mesesDaMedicao(months, mesInicial) {
   if (!mesInicial) return months;
   return months.filter(m => m.key >= mesInicial);
+}
+
+// Meses do seletor da Medição: com início definido, os anteriores a ele saem da lista (não há
+// medição ali). Exceção: mês anterior que JÁ tem medição no banco (`statusPorMes[mes]`, de
+// quando o início era outro) continua listado, para não deixar um registro sem como abrir.
+// Sem início, lista tudo. Diferente de mesesDaMedicao, que é a cadeia de aprovação e não
+// inclui esses meses.
+export function mesesDoSeletor(months, mesInicial, statusPorMes = {}) {
+  if (!mesInicial) return months;
+  return months.filter(m => m.key >= mesInicial || !!statusPorMes[m.key]);
+}
+
+// Regra do modal "Início da medição": o que impede de mudar o mês em que a medição começa.
+// Espelha a RPC definir_medicao_mes_inicial (migration 20260928000001): com início escolhido,
+// nenhuma medição pode existir ANTES dele; voltando ao primeiro mês do cronograma ('' / null),
+// nenhuma pode existir. Conta TODA linha de medicoes_mensais da obra (aberta, fechada ou
+// aprovada) porque é isso que a RPC conta: se a tela liberasse mais do que ela, o Salvar falharia
+// depois com a mensagem crua do banco.
+//
+// Só há bloqueio quando a escolha MUDA o início atual. Escolher de novo o que já vale (ex.:
+// "Primeiro mês do cronograma" numa obra sem início definido) não altera nada, então não há o que
+// proteger. Antes o aviso vermelho aparecia assim que o modal abria, em qualquer obra com medição.
+//
+// `foraDoCronograma`: meses com medição que o cronograma ATUAL não tem (ex.: o cronograma foi
+// reprogramado depois de a medição ser aberta). Esses meses não aparecem no seletor da tela, então
+// a pessoa não tem como ver nem excluir essa medição, e por isso a tela precisa nomeá-la em vez
+// de só dizer que "existe medição".
+export function avaliarInicioMedicao({ escolha, mesInicial, mesesComMedicao = [], months = [] }) {
+  const novo = escolha || null;
+  const atual = mesInicial || null;
+  const noCronograma = new Set(months.map(m => m.key));
+  // "AAAA-MM" ordena como string; não depende da ordem que veio do banco.
+  const todas = mesesComMedicao
+    .filter(m => m && m.mes_referencia)
+    .map(m => ({ mes: m.mes_referencia, status: m.status, foraDoCronograma: !noCronograma.has(m.mes_referencia) }))
+    .sort((a, b) => (a.mes < b.mes ? -1 : a.mes > b.mes ? 1 : 0));
+  const semMudanca = novo === atual;
+  return {
+    semMudanca,
+    // Voltar ao primeiro mês do cronograma: qualquer medição impede. Início em um mês: as anteriores a ele.
+    impedem: semMudanca ? [] : todas.filter(m => (novo ? m.mes < novo : true)),
+    voltandoAoCronograma: !novo && !semMudanca,
+    foraDoCronograma: todas.filter(m => m.foraDoCronograma),
+  };
 }
 
 // Bloqueia a abertura se alguma folha com término num mês anterior a mesRefKey ainda não

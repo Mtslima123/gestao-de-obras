@@ -1,11 +1,12 @@
 // Testes de reprogramarRestante — fraciona uma tarefa parcialmente executada em
 // duas: o pedaço já feito (100%, fica onde estava) e o restante (empurrado pro
-// dia 1 do mês seguinte ao término do fragmento já executado, com data fixa).
+// dia 1 do mês seguinte ao término do fragmento já executado, com "não iniciar antes de").
 // Funções puras, rodam em node.
 import { describe, it, expect, beforeEach } from 'vitest';
 import { setWorkCal, dateToOffset, offsetToISO, taskEnd } from '../modules/cronograma/cronogramaDateUtils';
 import { reprogramarRestante, commitFieldChange, computeMonthlyDist, computeSuccessors } from '../modules/cronograma/scheduleEngine';
 import { computeValorVinculadoMap } from '../modules/cronograma/ganttUtils';
+import { gmConflicts } from '../modules/cronograma/cronogramaShared';
 
 beforeEach(() => {
   setWorkCal({ dias: [], sabadoUtil: false });
@@ -49,14 +50,38 @@ describe('reprogramarRestante', () => {
     expect(restante.valorVinculadoFixo).toBeNull();
   });
 
-  it('restante fica com restrição mso pro dia 1 do mês seguinte ao término do executado', () => {
+  it('restante fica com "não iniciar antes de" (snet) no dia 1 do mês seguinte ao término do executado', () => {
     const out = reprogramarRestante('T1', [baseTarefa()]);
     const restante = out.find(e => e.parentId === 'T1' && e.avanco === 0);
     // inicio:0 (01/03/2024) + fechadoDur:10 dias úteis -> workEnd(0,10) = offset 14 = 15/03/2024.
-    // Mês seguinte a março/2024 = abril/2024.
-    expect(restante.restricaoTipo).toBe('mso');
+    // Mês seguinte a março/2024 = abril/2024. Sem predecessora mais tardia, começa no dia 1º.
+    expect(restante.restricaoTipo).toBe('snet');
     expect(restante.restricaoData).toBe('2024-04-01');
     expect(restante.inicio).toBe(dateToOffset('2024-04-01'));
+  });
+
+  it('restante cuja predecessora termina depois do dia 1º espera por ela, sem conflito (caso ÍON 706/707/710)', () => {
+    // A 7ª depende (TI) da 6ª. Reprogramadas as duas no mesmo mês, os dois restantes caem no
+    // dia 1º do mês seguinte. Com "deve iniciar em" o da 7ª ficava cravado no mesmo dia do da
+    // 6ª e acusava conflito; com "não iniciar antes de" ele passa para depois do término do da 6ª.
+    // A 7ª é dividida ANTES da 6ª (ordem do caso real), então o "(executado)" 100% da 7ª já existe
+    // quando a 6ª é dividida: ele não pode ficar preso ao restante da 6ª (ver religarSucessoras).
+    const sexta = baseTarefa({ id: 'T6', etapa: '6º Tipo II', inicio: dateToOffset('2024-03-01'), dur: 10, avanco: 50 });
+    const setima = baseTarefa({ id: 'T7', etapa: '7º Tipo II', inicio: dateToOffset('2024-03-15'), dur: 10, avanco: 50, dep: [{ id: 'T6', tipo: 'TI', lag: 0 }] });
+    const depoisDa7 = reprogramarRestante('T7', [sexta, setima]);
+    const out = reprogramarRestante('T6', depoisDa7);
+
+    const folha = (idPai, avanco) => out.find(e => e.parentId === idPai && e.avanco === avanco);
+    const f6 = folha('T6', 100), r6 = folha('T6', 0);
+    const f7 = folha('T7', 100), r7 = folha('T7', 0);
+    expect(r6.inicio).toBe(dateToOffset('2024-04-01'));
+    expect(r7.restricaoTipo).toBe('snet');
+    // o restante da 7ª começa quando o da 6ª termina, e não no mesmo dia 1º
+    expect(r7.inicio).toBeGreaterThanOrEqual(taskEnd(r6));
+    // restante espera os dois pedaços da 6ª; o executado (100%) liga só ao executado da 6ª
+    expect(r7.dep.map(d => d.id).sort()).toEqual([f6.id, r6.id].sort());
+    expect(f7.dep.map(d => d.id)).toEqual([f6.id]);
+    expect(gmConflicts(out)).toEqual([]);
   });
 
   it('o restante cai no mês seguinte ao INÍCIO da tarefa, mesmo quando o executado termina no último dia útil do mês (caso que pulava um mês)', () => {
@@ -233,13 +258,61 @@ describe('reprogramarRestante', () => {
       expect(s.dep.every(d => d.tipo === 'TT' && d.lag === 3)).toBe(true);
     });
 
-    it('II e IT vão só para o executado (que mantém o início original), senão a sucessora andaria ~1 mês', () => {
+    // Decisão de 17/11/2026 (antes II e IT iam só para o executado): a tarefa não foi concluída, o
+    // restante faz parte dela, então quem dependia do início dela também depende do restante.
+    it('II e IT também vão para as DUAS folhas, com o mesmo tipo e lag, e deixam de depender do grupo', () => {
       ['II', 'IT'].forEach((tipo) => {
         const out = reprogramarRestante('T1', cenario([{ id: 'T1', tipo, lag: 2 }]));
+        const { fechado, restante } = folhas(out);
+        const s = out.find(e => e.id === 'S');
+        expect(s.dep.map(d => d.id).sort()).toEqual([fechado.id, restante.id].sort());
+        expect(s.dep.every(d => d.tipo === tipo && d.lag === 2)).toBe(true);
+        expect(s.dep.some(d => d.id === 'T1')).toBe(false);
+      });
+    });
+
+    // 18/11/2026 (caso ÍON 709): o "(executado)" de outra tarefa dividida antes é 100% e tem data
+    // congelada. Ligado ao restante (futuro) ele acusava conflito que o agendador não desfaz.
+    it('sucessora já concluída (100%) liga só ao executado, em qualquer tipo, e não acusa conflito', () => {
+      ['TI', 'TT', 'II', 'IT'].forEach((tipo) => {
+        const out = reprogramarRestante('T1', cenario(
+          [{ id: 'T1', tipo, lag: 0 }],
+          { avanco: 100, inicio: dateToOffset('2024-03-20'), dur: 2 },
+        ));
         const { fechado } = folhas(out);
         const s = out.find(e => e.id === 'S');
-        expect(s.dep).toEqual([{ id: fechado.id, tipo, lag: 2 }]);
+        expect(s.dep).toEqual([{ id: fechado.id, tipo, lag: 0 }]);
+        expect(gmConflicts(out).filter(c => c.succ === 'S')).toEqual([]);
       });
+    });
+
+    it('sucessora quase concluída (99%) continua nas DUAS folhas: só 100% fica congelada', () => {
+      const out = reprogramarRestante('T1', cenario([{ id: 'T1', tipo: 'TI', lag: 0 }], { avanco: 99 }));
+      const { fechado, restante } = folhas(out);
+      expect(out.find(e => e.id === 'S').dep.map(d => d.id).sort()).toEqual([fechado.id, restante.id].sort());
+    });
+
+    it('II: a sucessora passa a esperar o INÍCIO do restante (1º do mês seguinte); a de TI segue o fim do grupo (caso 192 e 99)', () => {
+      const etapas = [
+        ...cenario([{ id: 'T1', tipo: 'II', lag: 0 }]),
+        baseTarefa({ id: 'S2', displayId: 13, etapa: 'Sucessora TI', avanco: 0, dep: [{ id: 'T1', tipo: 'TI', lag: 0 }] }),
+      ];
+      const out = reprogramarRestante('T1', etapas);
+      const { fechado, restante } = folhas(out);
+      const porII = out.find(e => e.id === 'S');
+      const porTI = out.find(e => e.id === 'S2');
+      expect(porII.inicio).toBe(restante.inicio);
+      expect(porII.inicio).toBeGreaterThan(fechado.inicio);
+      expect(porTI.inicio).toBe(taskEnd(out.find(e => e.id === 'T1')));
+    });
+
+    it('as duas folhas aparecem como predecessoras da sucessora II na Lista e ela é Sucessora das duas', () => {
+      const out = reprogramarRestante('T1', cenario([{ id: 'T1', tipo: 'II', lag: 0 }]));
+      const { fechado, restante } = folhas(out);
+      const succ = computeSuccessors(out);
+      expect(succ[fechado.id]).toEqual(['S']);
+      expect(succ[restante.id]).toEqual(['S']);
+      expect(succ['T1']).toEqual([]);
     });
 
     it('as outras predecessoras da sucessora ficam como estavam, e dependência em formato antigo (texto) também é religada', () => {

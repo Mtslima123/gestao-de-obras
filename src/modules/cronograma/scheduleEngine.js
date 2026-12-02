@@ -171,6 +171,139 @@ export function computeRowNumberMap(etapas) {
   return map;
 }
 
+// ─── Vínculo cruzado (ciclo) ─────────────────────────────────────────────────
+// Como no MS Project, A não pode depender de B se B já depende de A, nem por uma cadeia (A→B→C→A):
+// o agendador não tem por onde começar e deixa as tarefas do ciclo paradas (ver schedulePass).
+// Antecessoras de cada tarefa para este efeito: a folha tem as do `dep`; o grupo tem as filhas diretas,
+// porque o envelope dele vem delas (updateParentBounds), e o `dep` do próprio grupo é ignorado, como o
+// agendador já faz. Assim "X depende do grupo G e uma filha de G depende de X" também fecha ciclo, e uma
+// tarefa não pode depender do grupo a que pertence. Map id -> [{ id, filho }] (`filho`: a aresta é a
+// filha do grupo, não um vínculo).
+export function grafoDeAntecessoras(etapas) {
+  const ids = new Set(etapas.map(e => e.id));
+  const g = new Map();
+  etapas.forEach(e => { if (!g.has(e.id)) g.set(e.id, []); });
+  etapas.forEach(e => {
+    if (!e.isGroup) {
+      (e.dep || []).forEach(d => {
+        const pid = typeof d === 'string' ? d : d.id;
+        if (ids.has(pid)) g.get(e.id).push({ id: pid, filho: false });
+      });
+    }
+    if (e.parentId && ids.has(e.parentId)) g.get(e.parentId).push({ id: e.id, filho: true });
+  });
+  return g;
+}
+
+// O vínculo `predId -> succId` (succId passa a depender de predId) fecha ciclo? Devolve null se não, ou
+// { tipo, caminho }: `caminho` = [succId, ..., predId], a cadeia que já existia de succId até predId (o
+// vínculo novo fecha a volta). tipo: 'mutuo' (predId já depende direto de succId: "já estão vinculadas
+// entre si"), 'hierarquia' (succId é filha de predId, direta ou não) ou 'ciclo' (cadeia mais longa).
+// `grafo` opcional: quem confere vários vínculos em sequência mantém o próprio grafo atualizado em vez de
+// reconstruí-lo a cada chamada. Autoligação não é tratada aqui (quem chama já a descarta).
+export function criaCiclo(etapas, succId, predId, grafo = grafoDeAntecessoras(etapas)) {
+  if (!succId || !predId || succId === predId) return null;
+  const via = new Map([[predId, null]]); // id -> { de, filho }: de quem partimos para chegar nele
+  const pilha = [predId];
+  while (pilha.length) {
+    const id = pilha.pop();
+    const antecessoras = grafo.get(id) || [];
+    for (let i = 0; i < antecessoras.length; i++) {
+      const a = antecessoras[i];
+      if (via.has(a.id)) continue;
+      via.set(a.id, { de: id, filho: a.filho });
+      if (a.id === succId) {
+        const caminho = [succId];
+        const filhos = [];
+        for (let atual = via.get(succId); atual; atual = via.get(atual.de)) {
+          caminho.push(atual.de);
+          filhos.push(atual.filho);
+        }
+        const tipo = caminho.length === 2 && !filhos[0] ? 'mutuo'
+          : filhos.every(Boolean) ? 'hierarquia' : 'ciclo';
+        return { tipo, caminho };
+      }
+      pilha.push(a.id);
+    }
+  }
+  return null;
+}
+
+// Texto do aviso (toast). Linhas citadas pelo número da calha, o mesmo que se digita em Predecessora.
+export function mensagemDeCiclo(etapas, ciclo) {
+  if (ciclo.tipo === 'mutuo') return 'Estas tarefas já estão vinculadas entre si.';
+  if (ciclo.tipo === 'hierarquia') return 'Uma tarefa não pode ser vinculada ao grupo a que pertence.';
+  const linhas = computeRowNumberMap(etapas);
+  const volta = [...ciclo.caminho, ciclo.caminho[0]].map(id => linhas[id]);
+  const mostradas = volta.length > 7 ? [...volta.slice(0, 3), '…', ...volta.slice(-3)] : volta;
+  return `Vínculo recusado: criaria um ciclo (linhas ${mostradas.join(', ')}).`;
+}
+
+// Vários vínculos recusados de uma vez (colar, Vincular, Ctrl+F2): `recusados` = [{ succId, predId, ciclo }].
+export function resumoDeCiclos(etapas, recusados) {
+  if (!recusados.length) return '';
+  const primeira = mensagemDeCiclo(etapas, recusados[0].ciclo);
+  if (recusados.length === 1) return primeira;
+  return `${recusados.length} vínculos recusados por criarem ciclo. ${primeira}`;
+}
+
+// Ids que estão num ciclo de vínculos (componente fortemente conexo com mais de um nó, ou autoligação).
+// Tarjan iterativo: uma cadeia longa de tarefas não pode estourar a pilha de chamadas.
+export function idsEmCiclo(etapas) {
+  const g = grafoDeAntecessoras(etapas);
+  const indice = new Map(), baixo = new Map(), naPilha = new Set(), pilha = [], emCiclo = new Set();
+  let n = 0;
+  const entrar = (id, chamadas) => {
+    indice.set(id, n); baixo.set(id, n); n++;
+    pilha.push(id); naPilha.add(id);
+    chamadas.push({ id, i: 0 });
+  };
+  for (const raiz of g.keys()) {
+    if (indice.has(raiz)) continue;
+    const chamadas = [];
+    entrar(raiz, chamadas);
+    while (chamadas.length) {
+      const f = chamadas[chamadas.length - 1];
+      const vizinhas = g.get(f.id);
+      if (f.i < vizinhas.length) {
+        const w = vizinhas[f.i++].id;
+        if (w === f.id) emCiclo.add(w);
+        if (!indice.has(w)) entrar(w, chamadas);
+        else if (naPilha.has(w)) baixo.set(f.id, Math.min(baixo.get(f.id), indice.get(w)));
+        continue;
+      }
+      if (baixo.get(f.id) === indice.get(f.id)) {
+        const componente = [];
+        let w;
+        do { w = pilha.pop(); naPilha.delete(w); componente.push(w); } while (w !== f.id);
+        if (componente.length > 1) componente.forEach(x => emCiclo.add(x));
+      }
+      chamadas.pop();
+      if (chamadas.length) {
+        const pai = chamadas[chamadas.length - 1].id;
+        baixo.set(pai, Math.min(baixo.get(pai), baixo.get(f.id)));
+      }
+    }
+  }
+  return emCiclo;
+}
+
+// Tarefas que PASSARAM a estar num ciclo entre `antes` e `depois`, na ordem de `depois`. Ciclo que já
+// existia (dado antigo) não conta: editar uma tarefa qualquer não pode ser barrado por ele.
+export function ciclosNovos(antes, depois) {
+  const antigos = idsEmCiclo(antes);
+  const agora = idsEmCiclo(depois);
+  return depois.filter(e => agora.has(e.id) && !antigos.has(e.id)).map(e => e.id);
+}
+
+// Aviso para o commit que seria recusado por ciclos novos (as linhas citadas são as de `depois`).
+export function mensagemDeCiclosNovos(depois, ids) {
+  const linhas = computeRowNumberMap(depois);
+  const nums = ids.map(id => linhas[id]);
+  const mostradas = nums.length > 6 ? [...nums.slice(0, 6), '…'] : nums;
+  return `Alteração desfeita: criaria um ciclo entre vínculos (linhas ${mostradas.join(', ')}).`;
+}
+
 // ID PERMANENTE de cada tarefa (id interno -> displayId): é o número da coluna "ID" (Lista, Gantt,
 // Medição, Orçamento × Cronograma). Fixo desde a criação: inserir, mover ou excluir linhas não muda
 // o número de nenhuma outra tarefa, e tarefa nova recebe um número novo no fim da sequência
@@ -328,9 +461,32 @@ export function deleteTask(id, etapas) {
       }
     });
   }
-  return etapas
-    .filter(e => !toRemove.has(e.id))
-    .map(e => ({ ...e, dep: (e.dep || []).filter(d => !toRemove.has(typeof d === 'string' ? d : d.id)) }));
+  // Pais diretos que perdem filho nesta exclusão. Se ficarem sem nenhum, deixam de ser grupo: isGroup só era
+  // recalculado em Recuar/Avançar (recomputeHierarchy), então o pai seguia como linha-resumo sem filhos (seta,
+  // negrito, duração de resumo) e não havia como devolvê-lo a tarefa comum. Só quem perdeu filho AGORA é
+  // tocado: o "Novo grupo" (createGroup) nasce vazio de propósito, para a pessoa recuar tarefas para dentro dele.
+  const perdeuFilho = new Set();
+  etapas.forEach(e => {
+    if (toRemove.has(e.id) && e.parentId && !toRemove.has(e.parentId)) perdeuFilho.add(e.parentId);
+  });
+  const restantes = etapas.filter(e => !toRemove.has(e.id));
+  const temFilho = new Set(restantes.filter(e => e.parentId).map(e => e.parentId));
+  return restantes.map(e => {
+    const dep = (e.dep || []).filter(d => !toRemove.has(typeof d === 'string' ? d : d.id));
+    // collapsed volta a falso: se ela receber subtarefa de novo, a nova não pode nascer escondida.
+    if (e.isGroup && perdeuFilho.has(e.id) && !temFilho.has(e.id)) return { ...e, dep, isGroup: false, collapsed: false };
+    return { ...e, dep };
+  });
+}
+
+// Devolve a tarefa comum um grupo que está sem nenhum filho (menu de contexto da Lista). Cura os grupos que ficaram
+// vazios antes de deleteTask passar a revertê-los, e o "Novo grupo" que a pessoa desistiu de preencher. Só vale para
+// grupo sem filhos: com filhos o grupo é de verdade (Recuar/Avançar cuidam dele), e qualquer outro id devolve o
+// mesmo array, para quem chama saber que nada mudou. Mantém o resto da tarefa (nome, datas, peso, vínculos).
+export function converterGrupoEmTarefa(id, etapas) {
+  const alvo = etapas.find(e => e.id === id);
+  if (!alvo || !alvo.isGroup || etapas.some(e => e.parentId === id)) return etapas;
+  return etapas.map(e => (e.id === id ? { ...e, isGroup: false, collapsed: false } : e));
 }
 
 // Propaga delta de arrastar para todas as tarefas sucessoras (BFS)
@@ -589,8 +745,12 @@ export function updateParentBounds(etapas) {
 
 // Reprograma o restante de uma tarefa parcialmente executada: a fatia já feita
 // (avanco%) vira uma tarefa fechada (100%) onde a tarefa já estava; o que falta
-// vira uma tarefa nova começando no dia 1 do mês seguinte a hoje, com data fixa
-// (mso). A tarefa original vira um grupo e as sucessoras que apontavam pro id dela passam a
+// vira uma tarefa nova começando no dia 1 do mês seguinte a hoje, com a restrição "não iniciar
+// antes de" (snet) nessa data. Não pode ser "deve iniciar em" (mso): esse tipo ignora as
+// predecessoras, e dois restantes encadeados (o da 7ª depende do da 6ª) ficavam os dois cravados
+// no mesmo dia 1º, com conflito de precedência que o motor não conseguia desfazer. Com snet o
+// restante ainda nunca começa antes do dia 1º, mas espera as predecessoras quando elas terminam
+// depois. A tarefa original vira um grupo e as sucessoras que apontavam pro id dela passam a
 // apontar pras duas folhas novas (ver religarSucessoras); nenhuma outra tarefa muda de lugar,
 // de número (ID permanente) ou de dependência.
 // Religa as sucessoras da tarefa que acabou de virar grupo: cada dependência que apontava pro
@@ -598,9 +758,14 @@ export function updateParentBounds(etapas) {
 // ficava presa ao grupo: arrastar o "restante" no Gantt não a movia, as folhas novas ficavam sem
 // Sucessora e o caminho crítico parava no grupo.
 //  - TI e TT: nas DUAS folhas. O fim do restante domina, então as datas não mudam.
-//  - II e IT: só no "executado", que mantém o início original. Nas duas, o início do restante
-//    (1º do mês seguinte) empurraria a sucessora cerca de 1 mês e acusaria conflito falso.
+//  - II e IT: também nas DUAS folhas (decisão de 17/11/2026; antes iam só no "executado", desde
+//    20/10). A tarefa não foi concluída, o restante faz parte dela, então quem dependia do início
+//    dela passa a esperar o início do restante (1º do mês seguinte). Efeito conhecido e desejado:
+//    a sucessora anda cerca de 1 mês, e a Sucessora do restante também aparece na Lista.
 // Só mexe em quem dependia de `originalId`; as outras predecessoras da sucessora ficam intactas.
+//  - Sucessora JÁ CONCLUÍDA (100%, data congelada, ex.: o "(executado)" de outra tarefa dividida antes):
+//    liga só ao "(executado)". Ela não pode esperar o restante, que é trabalho futuro: o agendador não
+//    move tarefa concluída, então o vínculo com o restante acusaria um conflito sem saída.
 function religarSucessoras(etapas, originalId, fechadoId, restanteId) {
   const aponta = (d) => (typeof d === 'string' ? d : d.id) === originalId;
   return etapas.map(e => {
@@ -608,11 +773,11 @@ function religarSucessoras(etapas, originalId, fechadoId, restanteId) {
     if (!(e.dep || []).some(aponta)) return e;
     const dep = [];
     const tem = (id, tipo) => dep.some(x => x.id === id && (x.tipo || 'TI') === tipo);
+    const destinos = (e.avanco ?? 0) >= 100 ? [fechadoId] : [fechadoId, restanteId];
     (e.dep || []).forEach(d => {
       if (!aponta(d)) { dep.push(d); return; }
       const base = typeof d === 'string' ? { id: d, tipo: 'TI', lag: 0 } : d;
       const tipo = base.tipo || 'TI';
-      const destinos = (tipo === 'II' || tipo === 'IT') ? [fechadoId] : [fechadoId, restanteId];
       destinos.forEach(id => { if (!tem(id, tipo)) dep.push({ ...base, id }); });
     });
     return { ...e, dep };
@@ -684,7 +849,7 @@ export function reprogramarRestante(etapaId, etapas) {
     inicio: proxMes, dur: restanteDur,
     avanco: 0, status: 'upcoming',
     dep: cloneDep(),
-    restricaoTipo: 'mso', restricaoData: proxMesISO,
+    restricaoTipo: 'snet', restricaoData: proxMesISO,
     custo: restanteCusto, custoRealizado: restanteCustoRealizado,
     fator_peso: Math.max(0, 100 - perc), valorVinculadoFixo: null,
     modo: 'auto',
@@ -742,6 +907,19 @@ export function parseDep(raw, etapas) {
 // Campos que exigem reprogramação (recalcular datas via dependências)
 export const RESCHEDULE_FIELDS = ['dep', 'inicio', 'fim', 'duracaoDias', 'restricao', 'restricaoTipo', 'restricaoData', 'modo', 'avanco'];
 
+// Os vínculos que applyFieldToEtapa('dep') descarta por ciclo, para a tela avisar:
+// [{ succId, predId, ciclo }]. Mesma regra: só os novos, nunca os que a tarefa já tinha.
+export function depsRecusadosPorCiclo(etapas, taskId, rawValue) {
+  const e = etapas.find(x => x.id === taskId);
+  if (!e || e.isGroup) return [];
+  const atuais = new Set((e.dep || []).map(d => (typeof d === 'string' ? d : d.id)));
+  const grafo = grafoDeAntecessoras(etapas);
+  return parseDep(rawValue, etapas)
+    .filter(d => d.id !== e.id && !atuais.has(d.id))
+    .map(d => ({ succId: e.id, predId: d.id, ciclo: criaCiclo(etapas, e.id, d.id, grafo) }))
+    .filter(r => r.ciclo);
+}
+
 // Aplica um único campo a uma etapa (conversões de valor). Reutilizado pela Lista
 // (célula editável, colar em bloco) e pelo Formulário de Tarefa do Gantt.
 // NÃO trata 'id' (caso especial de renomeação, tratado no chamador).
@@ -775,7 +953,14 @@ export function applyFieldToEtapa(e, field, rawValue, etapas, resolveList) {
   // de propósito) — no-op aqui fecha o caminho de Delete/colar em bloco (ListaInterativa.jsx,
   // applyBlockEdits/pasteExternalText), que sem isso ainda conseguia escrever na célula em
   // branco de Predecessora de um grupo mesmo com duplo-clique/F2 já bloqueados pra ela.
-  if (field === 'dep')         { return e.isGroup ? e : { ...e, dep: parseDep(rawValue, etapas).filter(d => d.id !== e.id) }; }
+  // Vínculo NOVO que fecha ciclo (A depende de B e B de A, ou por cadeia) é descartado, como no Project.
+  // Os que a tarefa já tinha ficam: dado antigo em ciclo não some só porque a célula foi regravada.
+  // Quem precisa avisar a pessoa usa depsRecusadosPorCiclo.
+  if (field === 'dep') {
+    if (e.isGroup) return e;
+    const atuais = new Set((e.dep || []).map(d => (typeof d === 'string' ? d : d.id)));
+    return { ...e, dep: parseDep(rawValue, etapas).filter(d => d.id !== e.id && (atuais.has(d.id) || !criaCiclo(etapas, e.id, d.id))) };
+  }
   if (field === 'restricao') {
     // Campo virtual da coluna simplificada (estilo Project): só uma data, sem tipo à escolha.
     // Preenchida = "não iniciar antes de" (snet); vazia = sem restrição (asap).
@@ -790,7 +975,12 @@ export function applyFieldToEtapa(e, field, rawValue, etapas, resolveList) {
   if (field === 'fator_peso')  {
     if ((e.avanco ?? 0) >= 100) return e; // tarefa concluída: peso travado, não altera
     if (e.peso_travado) return e;         // cadeado do Distribuir pesos (Orçamento × Cronograma)
-    const v = parseFloat(rawValue); return { ...e, fator_peso: isNaN(v) ? 1 : Math.max(0, v) };
+    // Aceita a vírgula decimal brasileira ("28,32", "1.234,5": colar do Excel em português) e o ponto do input
+    // numérico ("28.32"). O ponto só vira milhar quando há vírgula: "1.234" segue sendo 1,234, como o input sempre
+    // gravou. Sem isso "28,32" virava 28 (parseFloat para na vírgula) e o colar do Excel perdia os decimais.
+    const txt = String(rawValue ?? '').trim();
+    const v = parseFloat(txt.includes(',') ? txt.replace(/\./g, '').replace(',', '.') : txt);
+    return { ...e, fator_peso: isNaN(v) ? 1 : Math.max(0, v) };
   }
   if (field.startsWith('cc_')) { return { ...e, customCols: { ...(e.customCols || {}), [field]: rawValue } }; }
   return { ...e, [field]: rawValue };
@@ -1016,6 +1206,15 @@ export function verificarRestricoes(etapas) {
   return violacoes;
 }
 
+// Avanço de um grupo como a tela mostra: uma casa decimal (63,87 → 63.9; 64 inteiro continua 64).
+// Nunca chega a 100 antes da hora: 99,96 aparece como 99.9, senão o grupo ganharia o "concluído"
+// (check verde, barra cheia) com trabalho ainda faltando. A folga de 1e-6 cobre a sobra de ponto
+// flutuante da média ponderada (todos os filhos a 100% dava 99.99999999999999).
+export function avancoExibido(exato) {
+  if (exato >= 100 - 1e-6) return 100;
+  return Math.min(99.9, Math.round(exato * 10) / 10);
+}
+
 // Computa valores consolidados para linhas de grupo processando de baixo para cima,
 // garantindo que sub-grupos já tenham valores corretos antes de computar o pai.
 export function computeGroupValues(etapas, weightOverride = null) {
@@ -1055,8 +1254,10 @@ export function computeGroupValues(etapas, weightOverride = null) {
     const children = childrenOf.get(g.id) || [];
     if (!children.length) return;
 
-    // Para filhos que são grupos, usa os valores já calculados nesta passagem
-    const childVals = children.map(c => ({ id: c.id, ...(result[c.id] || { inicio: c.inicio, dur: c.dur, avanco: c.avanco, custo: c.custo || 0 }) }));
+    // Para filhos que são grupos, usa os valores já calculados nesta passagem. O avanço do filho
+    // grupo entra pelo valor EXATO (avancoExato), não pelo que a tela mostra: com o arredondado, o
+    // erro de cada nível se somava no pai (ver avancoExibido).
+    const childVals = children.map(c => ({ id: c.id, ...(result[c.id] || { inicio: c.inicio, dur: c.dur, custo: c.custo || 0 }), avanco: result[c.id]?.avancoExato ?? c.avanco }));
 
     const w = (c) => weightOverride ? (weightOverride[c.id] || 0) : (c.custo || 0);
     const totalCusto = childVals.reduce((s, c) => s + w(c), 0);
@@ -1067,7 +1268,8 @@ export function computeGroupValues(etapas, weightOverride = null) {
     // Término do filho: grupo → envelope já calculado (result); folha → dias úteis (taskEnd).
     const fim    = Math.max(...children.map(c => { const v = result[c.id]; return v ? v.inicio + v.dur : taskEnd(c); }));
     result[g.id] = {
-      avanco:  Math.round(avanco),
+      avanco:  avancoExibido(avanco),
+      avancoExato: avanco,
       inicio,
       dur:     Math.max(1, fim - inicio),
       custo:   totalCusto,
@@ -1146,20 +1348,77 @@ export function parearEmSequencia(etapas, predIds, succIds, links) {
   return { pares, semPar };
 }
 
+// Separa tarefas pela tarefa PAI no modal Vincular tarefas (cabeçalhos da tabela de vínculos e
+// <optgroup> dos dropdowns). `ids` vem na ordem em que devem aparecer e o agrupamento é por trechos
+// CONTÍGUOS do mesmo pai: a ordem nunca muda, então a tabela continua na ordem do cronograma, a mesma
+// que o "Vincular em sequência" usa. Devolve [{ paiId, rotulo, ids }]; o rótulo é o nome do pai e,
+// quando dois pais DIFERENTES do conjunto têm o mesmo nome, ganha o avô: "Pai (Avô)". Tarefa sem pai (ou
+// com pai que não existe mais) forma um trecho sem rótulo (paiId null). Ids que não existem são ignorados.
+export function agruparPorPai(etapas, ids) {
+  const porId = new Map(etapas.map(e => [e.id, e]));
+  const grupos = [];
+  ids.forEach(id => {
+    const e = porId.get(id);
+    if (!e) return;
+    const pai = e.parentId ? porId.get(e.parentId) : null;
+    const paiId = pai ? pai.id : null;
+    const ultimo = grupos[grupos.length - 1];
+    if (ultimo && ultimo.paiId === paiId) { ultimo.ids.push(id); return; }
+    grupos.push({ paiId, rotulo: pai ? (pai.etapa || pai.id) : '', ids: [id] });
+  });
+  const paisPorNome = new Map();
+  grupos.forEach(g => {
+    if (!g.paiId) return;
+    if (!paisPorNome.has(g.rotulo)) paisPorNome.set(g.rotulo, new Set());
+    paisPorNome.get(g.rotulo).add(g.paiId);
+  });
+  grupos.forEach(g => {
+    if (!g.paiId || paisPorNome.get(g.rotulo).size < 2) return;
+    const avo = porId.get(porId.get(g.paiId)?.parentId);
+    if (avo) g.rotulo = `${g.rotulo} (${avo.etapa || avo.id})`;
+  });
+  return grupos;
+}
+
 // Aplica de uma vez o que o modal Vincular tarefas montou: vínculos NOVOS e alterações nos vínculos que a
 // sucessora já tem. `novos` = pares [sucessoraId, predecessoraId] (tipo e folga em `meta[sucessoraId]`,
 // padrão TI/0). `edicoes` = { [sucessoraId]: { [predecessoraAtualId]: { remover?, predId?, tipo?, lag? } } }
 // com só as diferenças em relação ao vínculo atual: `predId` troca a predecessora, `tipo`/`lag` mudam o
 // vínculo, `remover` o tira. Não duplica a mesma predecessora numa tarefa nem liga a tarefa a ela mesma.
-// Devolve { etapas, criados, alterados, removidos, ignorados } (`ignorados` = par novo que já existia);
-// só as tarefas afetadas ganham um objeto novo, e sem mudança nenhuma devolve o MESMO array.
+// Vínculo (novo ou troca de predecessora) que fecha ciclo, com o que já existe ou com outro do mesmo lote,
+// não entra: a troca fica como era e o novo é pulado. Os vínculos tirados pelo lote (`remover` e o lado
+// antigo de uma troca) saem do grafo ANTES da conferência, para que "tirar A→B e criar B→A" no mesmo lote
+// funcione em qualquer ordem das tarefas.
+// Devolve { etapas, criados, alterados, removidos, ignorados, ciclos } (`ignorados` = par novo que já existia;
+// `ciclos` = [{ succId, predId, ciclo }] recusados); só as tarefas afetadas ganham um objeto novo, e sem
+// mudança nenhuma devolve o MESMO array.
 export function aplicarVinculosEmLote(etapas, { novos = [], edicoes = {}, meta = {} } = {}) {
   let criados = 0, alterados = 0, removidos = 0, ignorados = 0;
+  const ciclos = [];
   const novosPorSucc = new Map();
   novos.forEach(([sid, pid]) => {
     if (!sid || !pid) return;
     if (!novosPorSucc.has(sid)) novosPorSucc.set(sid, []);
     novosPorSucc.get(sid).push(pid);
+  });
+  const grafo = grafoDeAntecessoras(etapas);
+  const grupos = new Set(etapas.filter(e => e.isGroup).map(e => e.id)); // dep de grupo não entra no grafo
+  const tirarAresta = (succId, predId) => {
+    const lista = grafo.get(succId) || [];
+    const i = lista.findIndex(a => a.id === predId && !a.filho);
+    if (i >= 0) lista.splice(i, 1);
+  };
+  const porAresta = (succId, predId) => {
+    if (!grupos.has(succId) && grafo.has(succId)) grafo.get(succId).push({ id: predId, filho: false });
+  };
+  etapas.forEach(e => {
+    const ed = edicoes[e.id];
+    if (!ed) return;
+    (e.dep || []).forEach(d => {
+      const id = typeof d === 'string' ? d : d.id;
+      const x = ed[id];
+      if (x?.remover || (x?.predId && x.predId !== id)) tirarAresta(e.id, id);
+    });
   });
   const saida = etapas.map(e => {
     const ed = edicoes[e.id];
@@ -1172,20 +1431,33 @@ export function aplicarVinculosEmLote(etapas, { novos = [], edicoes = {}, meta =
       if (x?.remover) { removidos++; return; }
       const novo = { id: x?.predId || d.id, tipo: x?.tipo ?? d.tipo ?? 'TI', lag: x?.lag ?? d.lag ?? 0 };
       if (novo.id === e.id || dep.some(o => o.id === novo.id)) { removidos++; return; } // autoligação ou duplicata
+      if (novo.id !== d.id) {
+        const ciclo = criaCiclo(etapas, e.id, novo.id, grafo);
+        if (ciclo) {
+          ciclos.push({ succId: e.id, predId: novo.id, ciclo });
+          dep.push({ id: d.id, tipo: d.tipo ?? 'TI', lag: d.lag ?? 0 }); // a troca é recusada: fica o vínculo de antes
+          porAresta(e.id, d.id);
+          return;
+        }
+        porAresta(e.id, novo.id);
+      }
       if (novo.id !== d.id || novo.tipo !== (d.tipo ?? 'TI') || novo.lag !== (d.lag ?? 0)) alterados++;
       dep.push(novo);
     });
     (adicionar || []).forEach(pid => {
       if (pid === e.id) return;
       if (dep.some(o => o.id === pid)) { ignorados++; return; }
+      const ciclo = criaCiclo(etapas, e.id, pid, grafo);
+      if (ciclo) { ciclos.push({ succId: e.id, predId: pid, ciclo }); return; }
       const m = meta[e.id];
       dep.push({ id: pid, tipo: m?.tipo || 'TI', lag: m?.lag ?? 0 });
+      porAresta(e.id, pid);
       criados++;
     });
     return { ...e, dep };
   });
   const mudou = criados || alterados || removidos;
-  return { etapas: mudou ? saida : etapas, criados, alterados, removidos, ignorados };
+  return { etapas: mudou ? saida : etapas, criados, alterados, removidos, ignorados, ciclos };
 }
 
 // Retorna o Set de ids de uma tarefa-pai + todos os seus descendentes (grupos e folhas),

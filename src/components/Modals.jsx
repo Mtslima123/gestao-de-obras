@@ -10,8 +10,15 @@ import { patchDeEdicaoDaObra } from '../modules/obras/obraPatchPure';
 
 // Modals, toasts, dropdowns — shared interactive components
 
+// Largura da barra lateral fixa à esquerda: o padding-left do `.app` (80px, ou 276px com o menu fixado). Sem barra
+// (celular, modo foco) não há `.app` com recuo e o valor é 0.
+const faixaDaBarra = () => {
+  const app = document.querySelector('.app');
+  return app ? parseFloat(getComputedStyle(app).paddingLeft) || 0 : 0;
+};
+
 // ----- Modal shell -----
-const Modal = ({ title, subtitle, onClose, footer, children, size = 'md', draggable = false, resizable = false, overlay = true }) => {
+const Modal = ({ title, subtitle, onClose, footer, children, size = 'md', draggable = false, resizable = false, overlay = true, fillBody = false, minimizable = false }) => {
   const nodeRef  = React.useRef(null);
   const dragging = React.useRef(false);
   const offset   = React.useRef({ x: 0, y: 0 });
@@ -26,6 +33,11 @@ const Modal = ({ title, subtitle, onClose, footer, children, size = 'md', dragga
   // `resizable`. Só sobrepõe o estilo: `pos` e `customSize` ficam intactos, então
   // restaurar devolve o modal exatamente onde e do tamanho que estava.
   const [maximizado, setMaximizado] = React.useState(false);
+  // Minimizar (opt-in via `minimizable`, para o modal solto sem fundo que fica por cima da tela que a
+  // pessoa precisa consultar): sobra só a barra do título, estreita, que ainda pode ser arrastada. Corpo e
+  // rodapé ficam escondidos (display:none), NÃO desmontados, então nada do que foi marcado ou digitado se
+  // perde. Prevalece sobre tela cheia e tamanho próprio no estilo, e restaurar devolve tudo como estava.
+  const [minimizado, setMinimizado] = React.useState(false);
   // Em tela cheia o modal começa DEPOIS da barra lateral: ela é fixa à esquerda e fica na frente
   // do modal (z-index 200 contra 100), então com `left: 8` o começo do conteúdo (título,
   // primeira coluna, botão Cancelar) sumia atrás dela. A faixa que o app reserva para a barra é o
@@ -41,6 +53,13 @@ const Modal = ({ title, subtitle, onClose, footer, children, size = 'md', dragga
     app?.addEventListener('transitionend', medir);
     return () => { window.removeEventListener('resize', medir); app?.removeEventListener('transitionend', medir); };
   }, [maximizado]);
+  // A barra lateral fica NA FRENTE do modal (z-index 200 contra 100). O modal solto (arrastável) era centralizado na
+  // tela inteira e com até 880px de largura, então numa janela estreita (tela dividida com outro programa) o começo
+  // dele ficava escondido atrás da barra. `faixa` é a largura da barra: o modal só usa a área à direita dela, mais
+  // estreito se for preciso. Sem barra (celular) vale 0 e nada muda.
+  const [faixa, setFaixa] = React.useState(() => (draggable ? faixaDaBarra() : 0));
+  const faixaRef = React.useRef(faixa);
+  faixaRef.current = faixa;
   // Mover e redimensionar por ponteiro (mouse, dedo ou caneta): só com mousedown/mousemove,
   // no celular e no tablet nada acontecia (o toque gera evento de mouse só no toque rápido,
   // nunca no arrasto). touch-action:none no cabeçalho e na alça impede o navegador de
@@ -60,8 +79,10 @@ const Modal = ({ title, subtitle, onClose, footer, children, size = 'md', dragga
   React.useEffect(() => {
     if (!draggable || !nodeRef.current) return;
     const el = nodeRef.current;
+    const f = faixaDaBarra();
+    const w = Math.min(el.offsetWidth, window.innerWidth - f - 16);
     setPos({
-      x: Math.max(0, Math.round((window.innerWidth  - el.offsetWidth)  / 2)),
+      x: Math.max(f > 0 ? f + 8 : 0, Math.round((window.innerWidth - w) / 2)),
       y: Math.max(0, Math.round((window.innerHeight - el.offsetHeight) / 4)),
     });
   }, [draggable]);
@@ -74,7 +95,7 @@ const Modal = ({ title, subtitle, onClose, footer, children, size = 'md', dragga
       const w = el ? el.offsetWidth  : 600;
       const h = el ? el.offsetHeight : 400;
       setPos({
-        x: Math.max(0, Math.min(window.innerWidth  - w,       e.clientX - offset.current.x)),
+        x: Math.max(faixaRef.current, Math.min(window.innerWidth - w, e.clientX - offset.current.x)),
         y: Math.max(0, Math.min(window.innerHeight - h - 8,   e.clientY - offset.current.y)),
       });
     };
@@ -130,20 +151,71 @@ const Modal = ({ title, subtitle, onClose, footer, children, size = 'md', dragga
     const caberNaTela = () => {
       const vw = window.innerWidth;
       const vh = window.innerHeight;
-      setCustomSize(s => (s && (s.w > vw - 16 || s.h > vh - 16) ? { w: Math.min(s.w, vw - 16), h: Math.min(s.h, vh - 16) } : s));
+      // Só o modal solto desconta a barra lateral (o centralizado pelo CSS não tem posição própria).
+      const f = draggable ? faixaDaBarra() : 0;
+      setFaixa(f);
+      setCustomSize(s => (s && (s.w > vw - f - 16 || s.h > vh - 16) ? { w: Math.min(s.w, vw - f - 16), h: Math.min(s.h, vh - 16) } : s));
       setPos(p => {
         const el = nodeRef.current;
         if (!p || !el) return p;
-        const w = Math.min(el.offsetWidth, vw - 16);
+        const w = Math.min(el.offsetWidth, vw - f - 16);
         const h = Math.min(el.offsetHeight, vh - 16);
-        const x = Math.max(0, Math.min(vw - w, p.x));
+        const x = Math.max(f, Math.min(vw - w, p.x));
         const y = Math.max(0, Math.min(vh - h - 8, p.y));
         return x === p.x && y === p.y ? p : { x, y };
       });
     };
+    // Fixar ou soltar o menu lateral muda a barra de 80px para 276px (e volta) com o modal aberto.
+    const app = document.querySelector('.app');
+    const aoTerminarTransicao = (e) => { if (e.target === app && e.propertyName === 'padding-left') caberNaTela(); };
     window.addEventListener('resize', caberNaTela);
-    return () => window.removeEventListener('resize', caberNaTela);
+    app?.addEventListener('transitionend', aoTerminarTransicao);
+    // O conteúdo também muda a altura do modal sozinho (ex.: o Vincular tarefas abre baixo e cresce ao marcar as
+    // tarefas, quando aparece a tabela de vínculos). A posição só era calculada ao abrir, com o modal ainda baixo,
+    // então ao crescer o rodapé (botões de ação) ficava abaixo da tela. Observar o tamanho do próprio modal e
+    // reencaixar na tela cobre esse caso; só mexe na posição, nunca no tamanho, então não gera laço.
+    const observador = typeof ResizeObserver !== 'undefined' && nodeRef.current
+      ? new ResizeObserver(caberNaTela)
+      : null;
+    observador?.observe(nodeRef.current);
+    return () => {
+      window.removeEventListener('resize', caberNaTela);
+      app?.removeEventListener('transitionend', aoTerminarTransicao);
+      observador?.disconnect();
+    };
   }, [draggable, resizable]);
+
+  // Quando a barra muda (menu fixado ou solto) a largura do modal muda junto, e só depois do render ela é a nova:
+  // reposiciona aqui, com a largura já aplicada (no resize da janela a conta é feita acima, com a largura viva).
+  React.useLayoutEffect(() => {
+    if (!draggable) return;
+    setPos(p => {
+      const el = nodeRef.current;
+      if (!p || !el) return p;
+      const vw = window.innerWidth;
+      const w = Math.min(el.offsetWidth, vw - faixa - 16);
+      const x = Math.max(faixa, Math.min(vw - w, p.x));
+      return x === p.x ? p : { ...p, x };
+    });
+  }, [faixa, draggable]);
+
+  // Ao restaurar, o modal volta maior do que a barra: se ela foi arrastada para perto da borda direita ou de
+  // baixo, o corpo e o rodapé (com os botões de ação) ficariam para fora da tela. Reencaixa com o tamanho já
+  // aplicado, como no girar do tablet acima.
+  React.useLayoutEffect(() => {
+    if (!draggable || minimizado) return;
+    setPos(p => {
+      const el = nodeRef.current;
+      if (!p || !el) return p;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const w = Math.min(el.offsetWidth, vw - faixaRef.current - 16);
+      const h = Math.min(el.offsetHeight, vh - 16);
+      const x = Math.max(faixaRef.current, Math.min(vw - w, p.x));
+      const y = Math.max(0, Math.min(vh - h - 8, p.y));
+      return x === p.x && y === p.y ? p : { x, y };
+    });
+  }, [minimizado, draggable]);
 
   const handleResizeDown = (e) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
@@ -159,6 +231,9 @@ const Modal = ({ title, subtitle, onClose, footer, children, size = 'md', dragga
   const modalStyle = {
     position: 'relative', // âncora pra alça de redimensionar (position:absolute); "fixed" abaixo sobrescreve quando draggable
     ...(draggable && pos ? { position: 'fixed', left: pos.x, top: pos.y, margin: 0 } : {}),
+    // A largura do CSS (100vw - 32px, limitada pelo max-width da classe) descontando a barra lateral: em tela larga o
+    // max-width vence e nada muda; em janela estreita o modal encolhe para caber ao lado da barra.
+    ...(draggable && faixa > 0 ? { width: `calc(100vw - ${faixa + 16}px)` } : {}),
     ...(customSize ? { width: customSize.w, height: customSize.h, maxWidth: 'none', maxHeight: 'none' } : {}),
     // 100dvh pelo mesmo motivo do .modal no celular: 100vh conta a barra do navegador
     // escondida e o rodapé ficaria abaixo da tela.
@@ -166,10 +241,18 @@ const Modal = ({ title, subtitle, onClose, footer, children, size = 'md', dragga
       position: 'fixed', left: recuoEsq, top: 8, margin: 0,
       width: `calc(100vw - ${recuoEsq + 8}px)`, height: 'calc(100dvh - 16px)', maxWidth: 'none', maxHeight: 'none',
     } : {}),
+    // Por último, para vencer a tela cheia e o tamanho próprio: só a barra do título, de altura automática.
+    ...(minimizado ? { width: 340, maxWidth: 'calc(100vw - 16px)', height: 'auto', minHeight: 0, maxHeight: 'none' } : {}),
   };
-  const headerStyle = draggable && !maximizado ? { cursor: 'grab', userSelect: 'none', touchAction: 'none' } : {};
+  const headerStyle = {
+    ...(draggable && !maximizado ? { cursor: 'grab', userSelect: 'none', touchAction: 'none' } : {}),
+    ...(minimizado ? { borderBottom: 'none' } : {}),
+  };
   const handleHeaderDoubleClick = (e) => {
-    if (!resizable || e.target.closest('button')) return;
+    if (e.target.closest('button')) return;
+    // Minimizado, o duplo clique na barra restaura (em vez de ir para tela cheia).
+    if (minimizado) { setMinimizado(false); return; }
+    if (!resizable) return;
     setMaximizado(m => !m);
   };
 
@@ -188,9 +271,16 @@ const Modal = ({ title, subtitle, onClose, footer, children, size = 'md', dragga
         <div className="modal-header" style={headerStyle} onPointerDown={handleHeaderDown} onDoubleClick={handleHeaderDoubleClick}>
           <div>
             <div className="modal-title">{title}</div>
-            {subtitle && <div className="modal-sub">{subtitle}</div>}
+            {subtitle && !minimizado && <div className="modal-sub">{subtitle}</div>}
           </div>
-          {resizable && (
+          {minimizable && (
+            <button className="modal-max" onClick={() => setMinimizado(m => !m)}
+              aria-expanded={!minimizado}
+              aria-label={minimizado ? 'Restaurar' : 'Minimizar'} title={minimizado ? 'Restaurar' : 'Minimizar'}>
+              <Icon name={minimizado ? 'chevron-down' : 'minus'} size={15} />
+            </button>
+          )}
+          {resizable && !minimizado && (
             <button className="modal-max" onClick={() => setMaximizado(m => !m)}
               aria-label={maximizado ? 'Restaurar tamanho' : 'Tela cheia'} title={maximizado ? 'Restaurar tamanho' : 'Tela cheia'}>
               <Icon name={maximizado ? 'minimize' : 'maximize'} size={15} />
@@ -200,9 +290,11 @@ const Modal = ({ title, subtitle, onClose, footer, children, size = 'md', dragga
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
           </button>
         </div>
-        <div className="modal-body">{children}</div>
-        {footer && <div className="modal-footer">{footer}</div>}
-        {resizable && !maximizado && (
+        {/* fillBody (opt-in): em tela cheia ou redimensionado, o corpo vira coluna para um filho com
+            flex:1 (o campo de texto das anotações) ocupar o espaço que sobra. Sem a prop, nada muda. */}
+        <div className="modal-body" style={minimizado ? { display: 'none' } : fillBody && (maximizado || customSize) ? { display: 'flex', flexDirection: 'column' } : undefined}>{children}</div>
+        {footer && <div className="modal-footer" style={minimizado ? { display: 'none' } : undefined}>{footer}</div>}
+        {resizable && !maximizado && !minimizado && (
           <div className="modal-resize" onPointerDown={handleResizeDown} title="Arraste para redimensionar">
             <svg width="10" height="10" viewBox="0 0 10 10" style={{ opacity: 0.45 }}>
               <line x1="9" y1="1" x2="1" y2="9" stroke="currentColor" strokeWidth="1.4" />
@@ -893,4 +985,4 @@ const NovoOrcamentoModal = ({ onClose, obras = [], user, onCreated }) => {
   );
 };
 
-export { Modal, ToastProvider, useToast, NovaObraModal, ObraFormModal, NovaMedicaoModal, SolicitarCompraModal, NotifPanel, NovoOrcamentoModal };
+export { Modal, ToastProvider, useToast, NovaObraModal, ObraFormModal, NovaMedicaoModal, SolicitarCompraModal, NotifPanel, NovoOrcamentoModal, faixaDaBarra };
