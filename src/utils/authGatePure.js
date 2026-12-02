@@ -46,6 +46,15 @@ export function avisoAoSair({ semRede = false, fotos = 0, medicoes = 0 } = {}) {
   };
 }
 
+// Resposta de supabase.rpc('has_app_access'): a pessoa entrou e tem perfil ativo, mas o login
+// dela não traz o grupo do Entra que o banco exige. Sem ele toda tabela volta vazia (até para
+// admin) e o app mostrava menu e listas vazias sem explicar nada. Só vale como "sem grupo" a
+// resposta CERTA do servidor (sem erro e data === false): erro, timeout ou resposta vazia
+// nunca bloqueiam, senão uma rede ruim em campo trancaria quem tem acesso de verdade.
+export function acessoSemGrupo({ data, error } = {}) {
+  return !error && data === false;
+}
+
 export function decidirFonteDeSessao({ session, event, temCache, deslogamentoDeliberado, erroDeRede, offline }) {
   if (event === 'INITIAL_SESSION') return 'ignorar';
   if (deslogamentoDeliberado) return 'deslogado';
