@@ -1,5 +1,6 @@
 import { supabase } from '../../services/supabase';
 import { auditoriaService } from './auditoria.service';
+import { exigirLinhasGravadas } from '../../utils/linhasGravadasPure';
 
 const registrar = async (campos) => {
   const { data: { session } } = await supabase.auth.getSession();
@@ -80,10 +81,13 @@ export const usuariosService = {
   },
 
   atualizar: async (id, dados) => {
-    const res = await supabase
+    // .select('id') + exigirLinhasGravadas: o RLS recusa em silêncio (zero linhas, sem erro) e
+    // antes a tela dizia "salvo" e a auditoria registrava uma edição que não aconteceu.
+    const res = exigirLinhasGravadas(await supabase
       .from('user_profiles')
       .update({ ...dados, modulos_ids: dados.modulos_ids ?? [], abas_ids: dados.abas_ids ?? [], modulos_readonly_ids: dados.modulos_readonly_ids ?? [], abas_readonly_ids: dados.abas_readonly_ids ?? [], updated_at: new Date().toISOString() })
-      .eq('id', id);
+      .eq('id', id)
+      .select('id'), 'Sem permissão para alterar este usuário.');
     if (!res.error) registrar({
       modulo: 'usuarios', acao: 'editou',
       entidadeTipo: 'usuario', entidadeId: String(id),
@@ -95,7 +99,10 @@ export const usuariosService = {
   },
 
   excluir: async (id) => {
-    const res = await supabase.from('user_profiles').delete().eq('id', id);
+    const res = exigirLinhasGravadas(
+      await supabase.from('user_profiles').delete().eq('id', id).select('id'),
+      'Sem permissão ou o usuário já foi excluído.',
+    );
     if (!res.error) registrar({
       modulo: 'usuarios', acao: 'excluiu',
       entidadeTipo: 'usuario', entidadeId: String(id),

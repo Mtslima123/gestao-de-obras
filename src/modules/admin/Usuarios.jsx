@@ -197,8 +197,14 @@ const UsuariosScreen = ({ obras = [] }) => {
       } else {
         const { error } = await usuariosService.atualizar(editando.id, payload);
         if (error) throw error;
-        await usuariosService.desvincularObras(editando.id);
-        if (form.obrasIds.length > 0) await usuariosService.vincularObras(editando.id, form.obrasIds);
+        // Confere o erro dos dois passos: antes um vínculo recusado pelo banco passava como
+        // salvo. Se der erro o formulário continua aberto e salvar de novo refaz o par.
+        const { error: desvincErr } = await usuariosService.desvincularObras(editando.id);
+        if (desvincErr) throw desvincErr;
+        if (form.obrasIds.length > 0) {
+          const { error: vincErr } = await usuariosService.vincularObras(editando.id, form.obrasIds);
+          if (vincErr) throw vincErr;
+        }
       }
       await carregarUsuarios();
       fecharForm();
