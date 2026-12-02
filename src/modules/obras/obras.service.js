@@ -61,18 +61,26 @@ export const obrasService = {
     return res;
   },
 
+  // `dados` são SÓ os campos alterados (ver obraPatchPure.camposAlterados), nunca a linha
+  // inteira: gravar a linha toda a partir de estado velho desfazia mudanças de outras telas
+  // (BUG-016). Devolve a linha atual (`data`), que quem chama usa para atualizar a tela.
+  // Um UPDATE que não alcançou nenhuma linha (RLS) vira erro, em vez de sucesso falso.
   atualizar: async (id, dados) => {
     // RLS que recusa o UPDATE devolve zero linhas sem erro: sem conferir, a tela dizia
-    // "Obra atualizada" e nada mudava no banco (ver utils/linhasGravadasPure.js).
-    const res = exigirLinhasGravadas(
-      await supabase.from('obras').update(dados).eq('id', id).select('id'),
+    // "Obra atualizada" e nada mudava no banco (ver utils/linhasGravadasPure.js). Por isso
+    // `.select()` em vez de `.single()`: a mensagem de permissão vem de exigirLinhasGravadas.
+    const bruto = exigirLinhasGravadas(
+      await supabase.from('obras').update(dados).eq('id', id).select(),
       'Sem permissão para alterar esta obra.',
     );
+    // Quem chama espera `data` como a linha (objeto), como o .single() devolvia.
+    const res = bruto.error ? bruto : { ...bruto, data: bruto.data[0] };
+    const nome = res.data?.nome || dados.nome;
     if (!res.error) registrar({
       modulo: 'obras', acao: 'editou',
       entidadeTipo: 'obra', entidadeId: String(id),
-      obraId: id, obraNome: dados.nome,
-      descricao: `Atualizou dados da obra "${dados.nome || id}"`,
+      obraId: id, obraNome: nome,
+      descricao: `Atualizou dados da obra "${nome || id}"`,
       criticidade: 'media',
     });
     return res;

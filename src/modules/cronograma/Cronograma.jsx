@@ -7,13 +7,14 @@ import { logger } from '../../services/logger';
 import { friendlyError } from '../../utils/friendlyError';
 import { isNetworkError, connectivity, useRetryOnReconnect } from '../../utils/connectivity';
 import { OfflineFallback } from '../../components/OfflineFallback';
+import { ehObraSemCronograma, MSG_ERRO_CARGA_SERVIDOR } from './erroCargaPure';
 import { offlineCache } from '../../services/offlineCache';
 import { reduzirReprogramacoes } from '../../utils/offlinePure';
 import { SCurveChart } from './SCurveChart';
 import { SCurveChart2 } from './SCurveChart2';
 import { Modal, useToast } from '../../components/Modals';
 import { vinculoService, itemValor } from '../financeiro/vinculoService';
-import { computeValorVinculadoMap, computeCustoOrcadoMap } from './ganttUtils';
+import { computeValorVinculadoMap, computeCustoOrcadoMap, aplicarTravaDeValor } from './ganttUtils';
 import { podeVerAba, moduloSomenteLeitura, abaSomenteLeitura, isAdmin } from '../../utils/permissions';
 import { offsetToDate, offsetToISO, isoToBR, setWorkCal, taskEnd, taskEndDisplay, dateToOffset, dateToExcelSerial } from './cronogramaDateUtils';
 import {
@@ -481,15 +482,38 @@ const UsoTarefaView = ({ etapas, months, monthlyDist, obraId, obraNome = 'Projet
       const hdrs   = [...usoColOrderVisible.map(usoLabel), 'Valor (R$)', ...months.map(m => m.label), 'Total'];
       const HEADER_ROW  = 3;
       const groupRowIdx = [];
+      // Mapa de grupo → filhos diretos (calculado antes de dataRows para injetar fórmulas inline)
+      const childrenOf = new Map();
+      etapas.forEach((e, i) => {
+        if (!e.isGroup) return;
+        const N = e.nivel || 0;
+        const ch = [];
+        for (let j = i + 1; j < etapas.length; j++) {
+          const nj = etapas[j].nivel || 0;
+          if (nj === N + 1) ch.push(j);
+          else if (nj <= N) break;
+        }
+        childrenOf.set(i, ch);
+      });
+      const colMonthStart = nFixed + 1;
+      const colTotal = nFixed + 1 + months.length;
       const dataRows = etapas.map((e, i) => {
         const dist  = getDist(e);
         const total = Object.values(dist).reduce((s, v) => s + v, 0);
         if (e.isGroup) groupRowIdx.push(HEADER_ROW + 1 + i);
+        const ch = e.isGroup ? (childrenOf.get(i) || []) : [];
+        const fmla = (colIdx, v) => {
+          const col = XLSX.utils.encode_col(colIdx);
+          const partes = ch.map(ci => `${col}${HEADER_ROW + 2 + ci}`);
+          return { t: 'n', f: partes.length === 1 ? partes[0] : `SUM(${partes.join(',')})`, v };
+        };
         return [
           ...usoColOrderVisible.map(k => usoExcelVal(e, k)),
           e.isGroup ? '' : cfg.val(e),
-          ...months.map(m => dist[m.key] || 0),
-          total,
+          ...months.map((m, mi) => e.isGroup && ch.length > 0
+            ? fmla(colMonthStart + mi, dist[m.key] || 0)
+            : dist[m.key] || 0),
+          e.isGroup && ch.length > 0 ? fmla(colTotal, total) : total,
         ];
       });
       const totalGeralIdx = HEADER_ROW + 1 + dataRows.length;
@@ -2683,7 +2707,7 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
   // para que término/barras/duração usem dias úteis. Roda no render (síncrono).
   React.useMemo(() => { setWorkCal(feriadosCfg); return feriadosCfg; }, [feriadosCfg]);
   const [loadedObraId, setLoadedObraId] = React.useState(null);
-  const [cronogramaErro, setCronogramaErro] = React.useState(null); // só erro de REDE
+  const [cronogramaErro, setCronogramaErro] = React.useState(null); // falha de carga: rede, ou { servidor: true } (erro que não é de rede)
   // salvoEm do pacote guardado no aparelho em uso (sem rede, só no modo foco da Medição),
   // ou null quando os dados na tela vieram do banco. Ver restaurarDoAparelho em carregar().
   const [dadosDoAparelho, setDadosDoAparelho] = React.useState(null);
@@ -3017,6 +3041,17 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
         definirErroRede(dbErro);
         setLoadedObraId(obraSel); // essencial: senão isLoading nunca vira false e a tela
                                   // trava em "Carregando…" pra sempre, o fallback nunca aparece
+        return;
+      }
+      // Erro que não é de rede (5xx, JWT expirado, statement timeout) NÃO é "obra sem
+      // cronograma": só o PGRST116 (zero linhas) é. Antes caía no ramo de demonstração abaixo,
+      // com a cópia do ObraDetail ou o localStorage, edição liberada e o próximo save por cima
+      // das linhas de base e reprogramações do banco (BUG-003). Agora vira tela de erro com
+      // "Tentar novamente", sem edição e sem espelhar nada no cache.
+      if (dbErro && !ehObraSemCronograma(dbErro)) {
+        logger.error('cronograma: falha ao carregar (nao e rede)', { module: 'cronograma', action: 'carregar', obraSel, code: dbErro.code, status: dbErro.status, err: dbErro });
+        definirErroRede({ servidor: true, detalhe: dbErro });
+        setLoadedObraId(obraSel);
         return;
       }
       // Antes do reportSuccess: ele pode avisar a reconexão na hora, e o aviso olha estes
@@ -3551,19 +3586,9 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
     // Roda pra QUALQUER commit (Lista, Gantt, colar, etc.) — é o único caminho de gravação —
     // então também "pega" tarefas que já estavam 100% concluídas antes desta trava existir,
     // na primeira vez que qualquer edição tocar o cronograma delas.
-    const precisaTravar   = novas.some(e => !e.isGroup && (e.avanco ?? 0) >= 100 && e.valorVinculadoFixo == null);
-    const precisaDestravar = novas.some(e => !e.isGroup && (e.avanco ?? 0) < 100 && e.valorVinculadoFixo != null);
-    let ajustadas = novas;
-    if (precisaTravar || precisaDestravar) {
-      const valorMap = precisaTravar ? computeValorVinculadoMap(novas, vinculos, orcamentoItensMap) : null;
-      ajustadas = novas.map(e => {
-        if (e.isGroup) return e;
-        const done = (e.avanco ?? 0) >= 100;
-        if (done && e.valorVinculadoFixo == null) return { ...e, valorVinculadoFixo: valorMap[e.id] || 0 };
-        if (!done && e.valorVinculadoFixo != null) return { ...e, valorVinculadoFixo: null };
-        return e;
-      });
-    }
+    // Só congela com valor vinculado real (nunca 0 por falta de vínculo) e cura os zeros
+    // antigos: ver aplicarTravaDeValor em ganttUtils.js (BUG-005).
+    let ajustadas = aplicarTravaDeValor(novas, vinculos, orcamentoItensMap);
     // Tarefa que perdeu a última predecessora volta ao início do projeto (ver voltarAoInicioDoProjeto).
     // `etapas` ainda é o estado anterior a este commit.
     ajustadas = voltarAoInicioDoProjeto(etapas, ajustadas);
@@ -3858,12 +3883,19 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
       {isLoading
         ? <div className="text-muted" style={{ padding: 64, textAlign: 'center' }}>Carregando…</div>
         : cronogramaErro
-        ? <OfflineFallback
-            onRetry={() => recarregarCronograma()}
-            mensagem={hideChrome
-              ? 'Os dados desta obra não estão guardados neste aparelho. Com internet, abra esta obra pela Medição para poder consultar sem conexão.'
-              : undefined}
-          />
+        ? (cronogramaErro.servidor
+          ? <OfflineFallback
+              titulo="Não foi possível carregar o cronograma"
+              icone="alert-triangle"
+              mensagem={MSG_ERRO_CARGA_SERVIDOR}
+              onRetry={() => recarregarCronograma()}
+            />
+          : <OfflineFallback
+              onRetry={() => recarregarCronograma()}
+              mensagem={hideChrome
+                ? 'Os dados desta obra não estão guardados neste aparelho. Com internet, abra esta obra pela Medição para poder consultar sem conexão.'
+                : undefined}
+            />)
         : !obraSel || (etapas.length === 0 && !iniciando)
           ? (
             <div className="card" style={{ marginTop: 'var(--gap)', padding: '72px 24px', textAlign: 'center' }}>

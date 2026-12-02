@@ -18,14 +18,16 @@ import {
   XLSX_SUBTITLE_STYLE, aplicarEstiloLinha, ColumnHeaderFilterMenu,
 } from './cronogramaShared';
 import { passaFiltrosDeColuna } from './filtroColunasPure';
+import InputPercMedido from './InputPercMedido';
 import { OrdemPavimentosModal } from './cronogramaModais';
 import { pavimentosDoCronograma } from '../../utils/pavimentos';
 import {
   fmtPct100, computeDisciplinaInfo, buildItensMedicao, listarTarefasForaDoMes,
   parsePercInput, derivarStatus, computeArvoreMedicao, gruposParaNivel, computeTotaisMedicao,
-  computeResumo, validarFechamento, validarAbertura, mergePercMedido, buildSnapshotFechamento,
+  computeResumo, validarFechamento, validarAbertura, mergePercMedido, buildSnapshotFechamento, snapshotDeFechamento,
   hidratarSnapshot, computeArvoreForaDoMes, detectarDefasagem, mesesDaMedicao, mesesDoSeletor, avaliarInicioMedicao, ordenarPavimentos, chavePavimento,
-  aplicarAlteracoes, previstoDefasado, LIMITE_ANOTACAO, normalizarAnotacao, linhasDaAnotacao,
+  aplicarAlteracoes, serializarItensRascunho, resultadoGravacaoCondicional, MSG_ERRO_CARGA_MEDICAO,
+  previstoDefasado, LIMITE_ANOTACAO, normalizarAnotacao, linhasDaAnotacao,
   lerAnotacao, textoPuroDaAnotacao, anotacaoTemFormato, quebrarRunsEmLinhas, siRicoDoExcel, aplicarTextoRicoNoXlsx,
   linhasPrevistoDefasado, ehDuploCliqueNaLinha, lerMemoriaMedicao, gravarMemoriaMedicao, escolherMesDaMedicao,
   previstoDoRecorte,
@@ -781,6 +783,10 @@ export default function MedicaoMensal({
   // sem isto, offline caía no ramo "Nenhuma medição aberta / feche e aprove o mês
   // anterior", que é falso (o mês pode estar aberto, só não deu pra confirmar).
   const [medicaoOffline, setMedicaoOffline] = React.useState(false);
+  // Erro do servidor (5xx, JWT recusado, statement timeout) ao buscar a medição do mês. NÃO é
+  // "mês sem medição": a tela mostra o erro com "Tentar de novo" e não oferece "Abrir medição",
+  // que sobrescreveria o rascunho que existe e não conseguimos ler (BUG-019).
+  const [erroCarga, setErroCarga] = React.useState(false);
   // salvoEm da medição guardada no aparelho em uso (sem internet, só no modo foco), ou null.
   const [registroDoAparelho, setRegistroDoAparelho] = React.useState(null);
   const [retryTick, setRetryTick] = React.useState(0);
@@ -974,6 +980,7 @@ export default function MedicaoMensal({
       const guardado = hideChrome ? await offlineCache.ler('medicao', chaveMes) : null;
       const pendente = guardado ? await lerPendente() : null;
       if (!atual()) return;
+      setErroCarga(false);
       precisaRecarregarRef.current = true;
       if (guardado) {
         aplicarRegistro(guardado.dados.registro, pendente);
@@ -1000,8 +1007,21 @@ export default function MedicaoMensal({
       await semRede(regErro === TIMEOUT_REDE ? { message: 'Failed to fetch' } : regErro);
       return;
     }
+    if (regErro) {
+      // Falha que não é de rede: não dá para dizer se o mês tem medição. Limpa a tela (senão
+      // os itens do mês anterior ficariam editáveis sob o mês novo) e mostra o erro.
+      setMedicaoOffline(false);
+      setRegistroDoAparelho(null);
+      setRegistro(null);
+      setItensTrabalho([]);
+      setIdsManuais(new Set());
+      setErroCarga(true);
+      setCarregando(false);
+      return;
+    }
     const pendente = await lerPendente();
     if (!atual()) return;
+    setErroCarga(false);
     setMedicaoOffline(false);
     setRegistroDoAparelho(null);
     precisaRecarregarRef.current = false; // antes do reportSuccess, que lê este ref
@@ -1493,7 +1513,11 @@ export default function MedicaoMensal({
     () => arvoreCompleta.reduce((m, l) => (l.tipo === 'grupo' ? Math.max(m, l.nivel + 1) : m), 0),
     [arvoreCompleta]
   );
+  // `totais` segue os filtros da tela e serve só ao rodapé/export da tabela. O que é do mês
+  // inteiro (KPIs "Executado do mês/acumulado") usa `totaisCompletos`: filtrar por pavimento
+  // ou busca não pode mudar o executado do mês (BUG-008).
   const totais = React.useMemo(() => computeTotaisMedicao(filtradas, valorTotalBase), [filtradas, valorTotalBase]);
+  const totaisCompletos = React.useMemo(() => computeTotaisMedicao(itensTrabalho, valorTotalBase), [itensTrabalho, valorTotalBase]);
   const qtdForaDoMes = React.useMemo(() => filtradas.filter(i => i.foraDoMes).length, [filtradas]);
   const qtdVistas = React.useMemo(() => filtradas.filter(i => i.visto).length, [filtradas]);
 
@@ -1505,8 +1529,8 @@ export default function MedicaoMensal({
 
   const resumo = React.useMemo(() => {
     if (!mesRefKey) return { valorObra: 0, metaProgramada: 0, previstoAcumulado: 0, executadoMesPct: 0, executadoAcumulado: 0 };
-    return computeResumo({ monthlyTotals, mesRefKey, valorMedidoMes: totais.valorAMedir });
-  }, [monthlyTotals, mesRefKey, totais.valorAMedir]);
+    return computeResumo({ monthlyTotals, mesRefKey, valorMedidoMes: totaisCompletos.valorAMedir });
+  }, [monthlyTotals, mesRefKey, totaisCompletos.valorAMedir]);
 
   // "Previsto do mês" (KPI): só o previsto de verdade (valorTotalBase, exclui as manuais "fora
   // do mês" — mesma regra já usada pro peso/PESO% da tabela) como fração do valor total do
@@ -1681,19 +1705,46 @@ export default function MedicaoMensal({
 
   // Grava a lista no rascunho. `itens` explícito porque a inclusão/remoção manual precisa
   // salvar a lista nova no mesmo tick, antes do state ter sido aplicado.
-  const persistirRascunho = React.useCallback(async (itens, { silencioso = false } = {}) => {
-    if (bloqueado) return;
-    const { data, error } = await medicaoMensalService.salvarRascunho(obraId, mesRefKey, itens);
-    if (error) {
+  //
+  // UPDATE condicional por updated_at (BUG-020): grava só se o rascunho ainda é a versão que a
+  // tela conhece. Antes era upsert sem condição e a lista de uma tela velha desfazia o que
+  // outro aparelho tinha enviado pela fila. Em conflito a tela recarrega do banco e avisa; a
+  // alteração (incluir/remover tarefa) precisa ser refeita sobre o que está lá.
+  // As gravações entram numa fila (uma por vez): duas seguidas partiriam do mesmo updated_at e
+  // a segunda acusaria conflito com a PRÓPRIA gravação.
+  const filaListaRef = React.useRef(Promise.resolve());
+  const persistirRascunho = React.useCallback((itens, { silencioso = false } = {}) => {
+    const rodar = async () => {
+      if (bloqueado) return;
+      const reg = registroRef.current;
+      if (!reg?.id || reg.status !== 'rascunho') {
+        toast('Não foi possível salvar o rascunho. Recarregue a medição.', { tone: 'danger' });
+        return;
+      }
+      const resp = await medicaoMensalService.salvarRascunhoCondicional({
+        id: reg.id, itens: serializarItensRascunho(itens), updatedAtEsperado: reg.updated_at,
+      });
+      const resultado = resultadoGravacaoCondicional(resp);
+      if (resultado === 'ok') {
+        registroRef.current = resp.data; // já vale para a próxima da fila, antes do re-render
+        setRegistro(resp.data);
+        if (!silencioso) toast('Rascunho salvo', { tone: 'success', icon: 'check' });
+        return;
+      }
+      if (resultado === 'conflito') {
+        toast('A medição foi alterada por outro aparelho. Mostrei o que está no sistema: confira e refaça a alteração.', { tone: 'warning', icon: 'alert-triangle' });
+        setRetryTick((t) => t + 1);
+        return;
+      }
       // Falha SEMPRE avisa, mesmo no autosave silencioso (que só suprime o toast de
       // SUCESSO) — ficar sempre calado numa falha real fazia o usuário achar que salvou
       // e o valor sumir ao recarregar a página.
       toast('Não foi possível salvar o rascunho. Tente novamente.', { tone: 'danger' });
-      return;
-    }
-    setRegistro(data);
-    if (!silencioso) toast('Rascunho salvo', { tone: 'success', icon: 'check' });
-  }, [obraId, mesRefKey, bloqueado, toast]);
+    };
+    const fila = filaListaRef.current.catch(() => {}).then(rodar);
+    filaListaRef.current = fila;
+    return fila;
+  }, [bloqueado, toast]);
 
   // Ao reconectar: recarrega do banco quando a tela está em "Sem conexão" ou com a medição
   // do aparelho. O que foi preenchido sem internet não se perde: está na fila do aparelho,
@@ -1707,7 +1758,7 @@ export default function MedicaoMensal({
   // do primeiro salvamento, e um mês sem registro já vinha editável.
   const abrirMedicao = async () => {
     if (somenteConsulta) { avisarSemInternet(); return; }
-    if (readOnly || registro || foraDoPeriodo || anteriorNaoAprovada || anteriorSemReprogramacao) return;
+    if (readOnly || registro || erroCarga || foraDoPeriodo || anteriorNaoAprovada || anteriorSemReprogramacao) return;
     const { ok, pendentes } = validarAbertura(etapas, mesRefKey, wbsMap);
     if (!ok) { setPendenciasAbertura({ mesKey: mesRefKey, pendentes }); return; }
     setSalvando(true);
@@ -1722,9 +1773,16 @@ export default function MedicaoMensal({
       percPrevisto: resumo.valorObra > 0 ? (valorTotalBaseFresco / resumo.valorObra) * 100 : 0,
       percPrevistoAcumulado: resumo.previstoAcumulado,
     };
-    const { data, error } = await medicaoMensalService.salvarRascunho(obraId, mesRefKey, itens, previstoCongelado);
+    // INSERT: se o mês já tem medição (outro aparelho abriu), NÃO sobrescreve (BUG-019/020).
+    const { data, error, jaExiste } = await medicaoMensalService.abrir(obraId, mesRefKey, itens, previstoCongelado);
     setSalvando(false);
-    if (error) { toast('Não foi possível abrir a medição (tabela de medição ainda não disponível).', { tone: 'danger' }); return; }
+    if (jaExiste) {
+      toast('Esta medição já foi aberta em outro aparelho. Mostrando o que está no sistema.', { tone: 'warning', icon: 'alert-triangle' });
+      setRetryTick((t) => t + 1);
+      return;
+    }
+    if (error || !data) { toast('Não foi possível abrir a medição (tabela de medição ainda não disponível).', { tone: 'danger' }); return; }
+    registroRef.current = data;
     setRegistro(data);
     setItensTrabalho(itens);
     setIdsManuais(new Set());
@@ -1844,7 +1902,7 @@ export default function MedicaoMensal({
       percPrevisto: registro?.perc_previsto != null ? registro.perc_previsto : previstoMesPctAoVivo,
       percPrevistoAcumulado: registro?.perc_previsto_acumulado != null ? registro.perc_previsto_acumulado : resumo.previstoAcumulado,
     };
-    const snapshot = buildSnapshotFechamento(itensTrabalho, totais, previstoCongelado);
+    const snapshot = snapshotDeFechamento(itensTrabalho, previstoCongelado);
     const { data, error } = await medicaoMensalService.fechar(obraId, mesRefKey, snapshot, currentUser?.nome || currentUser?.email);
     // !data sem error acontece se o RLS filtrar a linha silenciosamente (0 linhas
     // afetadas) — sem essa checagem o toast de sucesso dispara mesmo sem ter fechado nada.
@@ -2035,9 +2093,17 @@ export default function MedicaoMensal({
     if (somenteConsulta) { avisarSemInternet(); return; }
     if (existePosteriorCriada || temPercMedidoPreenchido) return;
     setSalvando(true);
-    const { data, error } = await medicaoMensalService.excluir(obraId, mesRefKey);
+    // Condicional: só apaga se a medição ainda é o rascunho que a tela mostra. Uma tela antiga
+    // que mostra 0% apagava medição que outro aparelho já tinha preenchido (BUG-020).
+    const { data, error } = await medicaoMensalService.excluir(obraId, mesRefKey, { updatedAtEsperado: registroRef.current?.updated_at });
     setSalvando(false);
-    if (error || !data || data.length === 0) { toast('Não foi possível excluir a medição.', { tone: 'danger' }); return; }
+    if (!error && (!data || data.length === 0)) {
+      toast('A medição foi alterada por outro aparelho e não foi excluída. Mostrei o que está no sistema.', { tone: 'warning', icon: 'alert-triangle' });
+      setMostrarConfirmExcluir(false);
+      setRetryTick((t) => t + 1);
+      return;
+    }
+    if (error) { toast('Não foi possível excluir a medição.', { tone: 'danger' }); return; }
     setRegistro(null);
     setItensTrabalho([]);
     setIdsManuais(new Set());
@@ -2108,16 +2174,47 @@ export default function MedicaoMensal({
       const anotacaoRica  = anotacaoTemFormato(anotacaoParas);
       const HEADER_ROW  = anotacao ? 4 : 3;
       const linhas2     = linhasExport();
+      const idxValorAMedir = exportColsVisiveis.indexOf('valorAMedir');
+      const idxValorMedido = exportColsVisiveis.indexOf('valorMedido');
+      const idxMedido      = exportColsVisiveis.indexOf('medido');
+      // Mapa de grupo → filhos diretos (calculado antes de corpo para injetar fórmulas inline)
+      const childrenOf = new Map();
+      linhas.forEach((l, i) => {
+        if (l.tipo !== 'grupo') return;
+        const N = l.nivel || 0;
+        const ch = [];
+        for (let j = i + 1; j < linhas.length; j++) {
+          const nj = linhas[j].nivel || 0;
+          if (nj === N + 1) ch.push(j);
+          else if (nj <= N) break;
+        }
+        childrenOf.set(i, ch);
+      });
       const groupRowIdx = [];
       linhas2.forEach((l, i) => { if (l.grupo) groupRowIdx.push(HEADER_ROW + 1 + i); });
       // linhasExport() devolve objetos Date crus nas colunas inicio/termino porque o export
       // em PDF usa esses mesmos Date via toLocaleDateString — só aqui, pro Excel, convertemos
       // pro serial do Excel (ver dateToExcelSerial: entregar o Date object direto pro
       // xlsx-js-style jogava a data 1 dia pra trás em fuso negativo, ex. Brasil).
-      const corpo = linhas2.map(l => l.cells.map((v, i) => {
-        const id = exportColsVisiveis[i];
-        return (id === 'inicio' || id === 'termino') && v instanceof Date ? dateToExcelSerial(v) : v;
-      }));
+      const corpo = linhas2.map((l, i) => {
+        const ch = l.grupo ? (childrenOf.get(i) || []) : [];
+        const excelRow = HEADER_ROW + 2 + i;
+        return l.cells.map((v, ci) => {
+          const id = exportColsVisiveis[ci];
+          const val = (id === 'inicio' || id === 'termino') && v instanceof Date ? dateToExcelSerial(v) : v;
+          if (l.grupo && ch.length > 0 && (ci === idxValorAMedir || ci === idxValorMedido)) {
+            const col = XLSX.utils.encode_col(ci);
+            const partes = ch.map(cj => `${col}${HEADER_ROW + 2 + cj}`);
+            return { t: 'n', f: partes.length === 1 ? partes[0] : `SUM(${partes.join(',')})`, v: typeof val === 'number' ? val : 0 };
+          }
+          if (!l.grupo && ci === idxValorMedido && idxValorAMedir >= 0 && idxMedido >= 0) {
+            const colA = XLSX.utils.encode_col(idxValorAMedir);
+            const colM = XLSX.utils.encode_col(idxMedido);
+            return { t: 'n', f: `${colA}${excelRow}*${colM}${excelRow}`, v: typeof val === 'number' ? val : 0 };
+          }
+          return val;
+        });
+      });
       const totalRowIdx = HEADER_ROW + 1 + corpo.length;
       // Rótulo na 1ª coluna visível; nas outras, total (se a coluna tem total), null pra
       // data (célula formatada como DD/MM/YYYY não gosta de string vazia) ou '' pro resto.
@@ -2771,6 +2868,9 @@ export default function MedicaoMensal({
                       <div style={{ fontSize: 13.5 }}>Carregando medição…</div>
                     ) : medicaoOffline ? (
                       <OfflineFallback onRetry={() => setRetryTick((t) => t + 1)} mensagem={msgSemMedicaoGuardada} />
+                    ) : erroCarga ? (
+                      <OfflineFallback titulo="Não foi possível carregar a medição" icone="alert-triangle"
+                        mensagem={MSG_ERRO_CARGA_MEDICAO} onRetry={() => setRetryTick((t) => t + 1)} />
                     ) : !registro ? (
                       // Mês sem medição: o ciclo começa aqui. Nada de itens e nada editável
                       // até abrir — antes a tela já vinha preenchida e livre, sem registro.
@@ -2936,14 +3036,13 @@ export default function MedicaoMensal({
                         ao lado do campo não pode trocar de aba. */}
                     <td className="center" data-sem-duplo-clique>
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
-                        <input
+                        <InputPercMedido
                           className="input medicao-input-medido"
                           style={{ width: 56, height: 24, padding: '0 6px', textAlign: 'right' }}
-                          inputMode="decimal"
-                          value={l.percMedido}
+                          valor={l.percMedido}
                           disabled={bloqueado}
                           aria-label={`Percentual medido de ${l.descricao}`}
-                          onChange={e => alterarMedido(l.id, e.target.value)}
+                          onCommit={(v) => alterarMedido(l.id, v)}
                           onKeyDown={e => {
                             if (e.key !== 'Enter') return;
                             e.preventDefault();
@@ -3164,6 +3263,9 @@ export default function MedicaoMensal({
                 <div>Carregando medição…</div>
               ) : medicaoOffline ? (
                 <OfflineFallback onRetry={() => setRetryTick((t) => t + 1)} mensagem={msgSemMedicaoGuardada} />
+              ) : erroCarga ? (
+                <OfflineFallback titulo="Não foi possível carregar a medição" icone="alert-triangle"
+                  mensagem={MSG_ERRO_CARGA_MEDICAO} onRetry={() => setRetryTick((t) => t + 1)} />
               ) : !registro ? (
                 <>
                   <div>Nenhuma medição aberta para <strong>{mesLabel(mesRefKey)}</strong>.</div>
@@ -3235,13 +3337,12 @@ export default function MedicaoMensal({
                     </button>
                     <span className="mm-card-nome">{l.descricao}</span>
                     <span className="mm-card-pav">{nomePavimento(l.pavimento)}</span>
-                    <input
+                    <InputPercMedido
                       className="input medicao-input-medido mm-card-input"
-                      inputMode="decimal"
-                      value={l.percMedido}
+                      valor={l.percMedido}
                       disabled={bloqueado}
                       aria-label={`Percentual medido de ${l.descricao}`}
-                      onChange={e => alterarMedido(l.id, e.target.value)}
+                      onCommit={(v) => alterarMedido(l.id, v)}
                     />
                   </div>
                   {l.foraDoMes && (
