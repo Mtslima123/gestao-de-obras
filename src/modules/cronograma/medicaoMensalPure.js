@@ -300,6 +300,22 @@ export function computeResumo({ monthlyTotals, mesRefKey, valorMedidoMes = 0 }) 
   };
 }
 
+// Previsto do mês e previsto acumulado de um RECORTE da tela (pavimento, busca, filtros de coluna). O executado
+// do mês já segue o recorte (sai dos itens filtrados), então o previsto precisa seguir também, senão a
+// comparação entre os dois não faz sentido. `previstoMes` e `previstoAcumulado` são os da obra inteira
+// (congelados na abertura); `valorPrevistoRecorte` é o previsto dos itens do recorte (sem os "fora do mês") e
+// `valorTotalBase` o previsto de todos os itens do mês.
+//  - mês: a fatia do recorte no previsto do mês (a mesma conta do "Peso" total da tabela);
+//  - acumulado: o que vinha até o mês anterior continua da obra inteira (não há como separar por recorte) e só a
+//    parte do mês troca pela filtrada. Assim "executado acumulado - previsto acumulado" fica igual ao do mês.
+// Sem recorte (fatia 1) devolve os valores como vieram, sem passar por conta de ponto flutuante.
+export function previstoDoRecorte({ previstoMes, previstoAcumulado, valorPrevistoRecorte, valorTotalBase }) {
+  const fatia = valorTotalBase > 0 ? valorPrevistoRecorte / valorTotalBase : 1;
+  if (fatia === 1) return { mes: previstoMes, acumulado: previstoAcumulado };
+  const mes = previstoMes * fatia;
+  return { mes, acumulado: previstoAcumulado - previstoMes + mes };
+}
+
 // Previsto (mês e acumulado) congelado na abertura x o que o cronograma indica hoje. Só vale pra
 // medição ABERTA: numa fechada/aprovada o previsto é parte do documento fechado e só muda pelo
 // Reabrir. Devolve null quando não há o que oferecer (sem registro, não é rascunho, nada
