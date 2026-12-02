@@ -13,7 +13,7 @@ import { obrasService, obraDeleteErrorMessage } from './modules/obras/obras.serv
 import { logger, setContext, clearContext } from './services/logger';
 import { friendlyError } from './utils/friendlyError';
 import { isNetworkError, connectivity, useRetryOnReconnect } from './utils/connectivity';
-import { decidirFonteDeSessao, avisoAoSair } from './utils/authGatePure';
+import { decidirFonteDeSessao, avisoAoSair, acessoSemGrupo } from './utils/authGatePure';
 import { OfflineFallback } from './components/OfflineFallback';
 import { offlineCache } from './services/offlineCache';
 import { offlineQueue } from './services/offlineQueue';
@@ -176,6 +176,9 @@ const AppInner = () => {
   // segundos, com o botão do SSO que tiraria a pessoa do app.
   const [sessaoVerificada, setSessaoVerificada] = React.useState(false);
   const [acessoNegado, setAcessoNegado] = React.useState(false); // sessão válida, mas e-mail não autorizado
+  // Por que o acesso foi negado: 'sem-perfil' (e-mail sem cadastro ativo) ou 'sem-grupo'
+  // (cadastro ok, mas o login não traz o grupo do Entra e o banco devolveria tudo vazio).
+  const [motivoNegado, setMotivoNegado] = React.useState('sem-perfil');
   const [user,   setUser]             = React.useState(null);
   const [userProfile, setUserProfile] = React.useState(null);
   const [view, setView] = React.useState(() => {
@@ -421,6 +424,14 @@ const AppInner = () => {
     return { perfil: data ?? null, doCache: false, confirmado: !error || error.code === 'PGRST116' };
   };
 
+  // O login traz o grupo do Entra que o banco exige? (ver acessoSemGrupo em utils/authGatePure.js).
+  // Nunca rejeita e não espera mais de 8s: resposta que não veio vira "não sei", que não
+  // bloqueia ninguém. Roda junto com o perfil em aplicarSessao, então não atrasa o login.
+  const consultarGrupo = () => Promise.race([
+    Promise.resolve(authService.consultarAcessoAoGrupo()).catch((error) => ({ data: null, error })),
+    new Promise((r) => setTimeout(() => r({ data: null, error: { message: 'sem resposta do servidor' } }), 8000)),
+  ]);
+
   // Portão de acesso app-wide: só entra quem tem perfil cadastrado e ativo.
   // Centraliza a regra para valer tanto no restore de sessão quanto no login SSO.
   // O grupo de acesso do Azure AD (G-SOTER-<App>) é validado fora deste app: gate no
@@ -437,6 +448,7 @@ const AppInner = () => {
     if (!session?.user) {
       setAuthed(false);
       setAcessoNegado(false);
+      setMotivoNegado('sem-perfil');
       setUser(null);
       setUserProfile(null);
       clearContext(); // some o userId dos logs após logout
@@ -456,16 +468,24 @@ const AppInner = () => {
     setUser(session.user);
     setContext({ userId: session.user.id, userEmail: session.user.email }); // enriquece os logs
 
-    const { perfil, doCache, confirmado } = await loadUserProfile(session.user.email);
+    const [{ perfil, doCache, confirmado }, resGrupo] = await Promise.all([
+      loadUserProfile(session.user.email),
+      consultarGrupo(),
+    ]);
     if (gen !== sessaoGenRef.current || deslogamentoDeliberadoRef.current) return;
     const autorizado = !!perfil && perfil.status === 'ativo';
+    // Cadastro ativo, mas o login não traz o grupo: o banco devolveria tudo vazio (até para
+    // admin). Em vez de deixar entrar numa casca vazia, mostra a tela explicando. Perfil
+    // vindo do cache (sem rede) nunca entra aqui: não houve resposta do servidor.
+    const semGrupo = autorizado && !doCache && acessoSemGrupo(resGrupo);
     // Antes do setAuthed: as telas que montam a seguir já leem/gravam o cache deste usuário.
     offlineCache.definirUsuario(autorizado ? session.user.id : null);
     // Sessão real (mesmo com o perfil vindo do cache): a fila pode enviar o que ficou guardado.
     offlineQueue.definirSessao(autorizado ? { userId: session.user.id, real: true } : {});
     setUserProfile(perfil);
-    setAuthed(autorizado);
-    setAcessoNegado(!autorizado); // mantém a sessão para exibir o e-mail na tela de bloqueio
+    setAuthed(autorizado && !semGrupo);
+    setAcessoNegado(!autorizado || semGrupo); // mantém a sessão para exibir o e-mail na tela de bloqueio
+    setMotivoNegado(semGrupo ? 'sem-grupo' : 'sem-perfil');
     setSessaoVerificada(true);
     // Perfil do cache (sem rede): não renova o salvoEm — o teto de 30 dias continua
     // contando — e não adianta chamar o servidor.
@@ -474,7 +494,9 @@ const AppInner = () => {
       // Login confirmado pelo servidor: o que outra pessoa deixou neste aparelho sai.
       offlineCache.limparOutrosUsuarios(session.user.id);
       offlineQueue.limparVencidosDeOutros(session.user.id).catch(() => {});
-      salvarAuthCache({ userId: session.user.id, email: session.user.email, perfil });
+      // Sem o grupo não grava o snapshot de "autorizado": ele deixaria entrar offline numa
+      // casca sem dado nenhum. Nada do aparelho é apagado (pode ser claim passageiro).
+      if (!semGrupo) salvarAuthCache({ userId: session.user.id, email: session.user.email, perfil });
       // Fire-and-forget: RLS não deixa o usuário comum dar UPDATE direto na própria
       // linha, por isso passa por função SECURITY DEFINER estreita (só grava esta coluna).
       supabase.rpc('registrar_ultimo_acesso').then(({ error }) => {
@@ -503,6 +525,7 @@ const AppInner = () => {
     setUserProfile(cache.perfil);
     setAuthed(true);
     setAcessoNegado(false);
+    setMotivoNegado('sem-perfil');
     setSessaoVerificada(true);
   };
 
@@ -890,7 +913,7 @@ const AppInner = () => {
         )
       )}
       {acessoNegado && (
-        <AcessoNaoAutorizado email={user?.email} onSair={handleLogout} />
+        <AcessoNaoAutorizado email={user?.email} motivo={motivoNegado} onSair={handleLogout} />
       )}
       {authed && !acessoNegado && showMobileGate && (
         <ErrorBoundary>

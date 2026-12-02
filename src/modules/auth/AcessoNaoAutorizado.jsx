@@ -1,9 +1,28 @@
 import React from 'react';
 import { Icon } from '../../components/Icons';
 
-// Tela full-screen exibida quando o usuário autentica pela Microsoft mas o e-mail
-// não está cadastrado (ou está inativo) em user_profiles. Espelha o layout do Login.
-const AcessoNaoAutorizado = ({ email, onSair }) => {
+// Textos por motivo. 'sem-perfil': o e-mail não está cadastrado (ou está inativo) em
+// user_profiles. 'sem-grupo': o cadastro está ativo, mas o login não traz o grupo do Entra
+// que o banco exige; sem ele nenhuma tabela devolve dado, nem para admin. O grupo só é
+// regravado a cada login (SSO), por isso o texto manda sair e entrar de novo.
+const TEXTOS = {
+  'sem-perfil': {
+    titulo: 'Acesso não autorizado',
+    icone: 'shield', cor: 'var(--danger)', fundo: 'var(--danger-bg)',
+    sub: 'Sua conta foi autenticada, mas ainda não tem acesso liberado ao sistema. Contate o administrador do sistema para solicitar a liberação.',
+  },
+  'sem-grupo': {
+    titulo: 'Acesso ao grupo pendente',
+    // Pendência a resolver (não é "negado"): tom de aviso em vez do vermelho.
+    icone: 'alert', cor: 'var(--warning)', fundo: 'var(--warning-bg)',
+    sub: 'Sua conta foi autenticada e o cadastro está ativo, mas o login ainda não traz o grupo de acesso do Gestão de Obras. Peça ao TI para incluir você no grupo. Depois, clique em Sair e entre de novo: o grupo só é lido a cada login.',
+  },
+};
+
+// Tela full-screen exibida quando o usuário autentica pela Microsoft mas o acesso não
+// está liberado (ver TEXTOS). Espelha o layout do Login.
+const AcessoNaoAutorizado = ({ email, onSair, motivo = 'sem-perfil' }) => {
+  const textos = TEXTOS[motivo] || TEXTOS['sem-perfil'];
   const Brand = () => (
     <div className="login-brand">
       <div className="login-brand-bg"></div>
@@ -32,14 +51,11 @@ const AcessoNaoAutorizado = ({ email, onSair }) => {
       <div className="login-form-wrap">
         <div className="login-form-top" />
         <div className="login-form">
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', width: 56, height: 56, borderRadius: '50%', background: 'var(--danger-bg)', color: 'var(--danger)', marginBottom: 20 }}>
-            <Icon name="shield" size={26} />
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', width: 56, height: 56, borderRadius: '50%', background: textos.fundo, color: textos.cor, marginBottom: 20 }}>
+            <Icon name={textos.icone} size={26} />
           </div>
-          <h2 className="login-title">Acesso não autorizado</h2>
-          <p className="login-sub">
-            Sua conta foi autenticada, mas ainda não tem acesso liberado ao sistema.
-            Contate o administrador do sistema para solicitar a liberação.
-          </p>
+          <h2 className="login-title">{textos.titulo}</h2>
+          <p className="login-sub">{textos.sub}</p>
           {email && (
             <div className="login-error" style={{ marginTop: 16, background: 'var(--surface-muted)', color: 'var(--text-muted)' }}>
               <Icon name="alert" size={13} />

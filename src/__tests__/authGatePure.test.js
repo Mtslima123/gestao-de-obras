@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { decidirFonteDeSessao, avisoAoSair } from '../utils/authGatePure';
+import { decidirFonteDeSessao, avisoAoSair, acessoSemGrupo } from '../utils/authGatePure';
 
 const SESSAO = { user: { id: '1', email: 'a@soter.com.br' } };
 
@@ -74,5 +74,26 @@ describe('avisoAoSair', () => {
     const a = avisoAoSair({ semRede: true, medicoes: 2 });
     expect(a.titulo).toBe('Sair sem internet?');
     expect(a.texto).toContain('conexão voltar. Há 2 itens não enviados neste aparelho (o preenchimento de 2 medições).');
+  });
+});
+
+describe('acessoSemGrupo (login sem o grupo do Entra que o banco exige)', () => {
+  it('bloqueia só quando o servidor respondeu que NÃO tem o grupo', () => {
+    expect(acessoSemGrupo({ data: false, error: null })).toBe(true);
+  });
+
+  it('não bloqueia quem tem o grupo', () => {
+    expect(acessoSemGrupo({ data: true, error: null })).toBe(false);
+  });
+
+  it('não bloqueia quando a consulta falhou ou não respondeu (rede ruim em campo)', () => {
+    expect(acessoSemGrupo({ data: null, error: { message: 'sem resposta do servidor' } })).toBe(false);
+    expect(acessoSemGrupo({ data: null, error: null })).toBe(false);
+    expect(acessoSemGrupo({})).toBe(false);
+    expect(acessoSemGrupo()).toBe(false);
+  });
+
+  it('com erro não confia em data, mesmo que venha false', () => {
+    expect(acessoSemGrupo({ data: false, error: { message: 'x' } })).toBe(false);
   });
 });

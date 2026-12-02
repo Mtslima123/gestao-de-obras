@@ -27,6 +27,12 @@ export const authService = {
       },
     }),
 
+  // O login desta pessoa traz o grupo do Entra que o banco exige? É a mesma função que as
+  // policies chamam (has_app_access): quem recebe false não lê nenhuma tabela, nem sendo
+  // admin. O perfil em user_profiles não depende dela, então sem esta consulta a pessoa
+  // entrava e via tudo vazio sem saber o motivo. Devolve { data: boolean, error }.
+  consultarAcessoAoGrupo: () => supabase.rpc('has_app_access'),
+
   signOut: async () => {
     const { data: { session } } = await supabase.auth.getSession();
     if (session?.user) {
