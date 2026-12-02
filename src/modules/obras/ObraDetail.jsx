@@ -1704,6 +1704,16 @@ const UploadFotoModal = ({ obra, pavimentos = [], onGerenciarPavimentos, semRede
   const filesRef = React.useRef(files);
   filesRef.current = files;
 
+  // Foto aberta em tela cheia pra conferir antes de salvar (índice em `files`; null = fechada).
+  // O ref espelha o estado porque o Modal guarda o onClose da primeira renderização no
+  // listener de Esc: sem ele, Esc na foto aberta também fecharia o modal e perderia as fotos.
+  const [previewIdx, setPreviewIdx] = React.useState(null);
+  const previewIdxRef = React.useRef(null);
+  previewIdxRef.current = previewIdx;
+  const fecharModal = () => { if (previewIdxRef.current !== null) return; onClose(); };
+  // A legenda do visualizador mostra o que já foi preenchido no formulário.
+  const fotosPreview = files.map((f, i) => ({ id: i, url: f.preview, descricao: form.descricao, pavimento: form.pavimento, data: form.data }));
+
   // Revoga todos os objectURLs no unmount (usa ref pra pegar a lista mais recente,
   // já que o array final só é conhecido no momento do cleanup)
   React.useEffect(() => {
@@ -1760,7 +1770,8 @@ const UploadFotoModal = ({ obra, pavimentos = [], onGerenciarPavimentos, semRede
   };
 
   return (
-    <Modal title="Upload de Foto" onClose={onClose} draggable overlay={false}
+    <>
+    <Modal title="Upload de Foto" onClose={fecharModal} draggable overlay={false}
       footer={<>
         <button className="btn btn-ghost" onClick={onClose}>Cancelar</button>
         <button className="btn btn-primary" onClick={handleSave} disabled={saving}>
@@ -1793,7 +1804,8 @@ const UploadFotoModal = ({ obra, pavimentos = [], onGerenciarPavimentos, semRede
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
                 {files.map((f, i) => (
                   <div key={i} style={{ position: 'relative', width: 72, height: 72 }}>
-                    <img src={f.preview} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: 8 }} />
+                    <img src={f.preview} alt="" title="Ver foto" onClick={() => setPreviewIdx(i)}
+                      style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: 8, cursor: 'zoom-in' }} />
                     <button type="button" className="icon-btn"
                       style={{ position: 'absolute', top: -6, right: -6, width: 20, height: 20, background: 'var(--danger)', color: '#fff' }}
                       onClick={() => removerArquivo(i)}>
@@ -1819,7 +1831,7 @@ const UploadFotoModal = ({ obra, pavimentos = [], onGerenciarPavimentos, semRede
                 )}
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                {files.length} de {MAX_FOTOS} foto{MAX_FOTOS !== 1 ? 's' : ''} selecionada{files.length !== 1 ? 's' : ''} — mesma descrição e pavimento serão aplicados a todas.
+                {files.length} de {MAX_FOTOS} foto{MAX_FOTOS !== 1 ? 's' : ''} selecionada{files.length !== 1 ? 's' : ''} — mesma descrição e pavimento serão aplicados a todas. Toque na foto para ampliar.
               </div>
             </div>
           )
@@ -1842,6 +1854,15 @@ const UploadFotoModal = ({ obra, pavimentos = [], onGerenciarPavimentos, semRede
         </div>
       </div>
     </Modal>
+    {/* Portal pro body, como o próprio Modal: ele já sai por portal (z-index 100), então um
+        visualizador montado no meio da página ficaria atrás dele se algum ancestral formasse
+        contexto de empilhamento, e o position:fixed dentro de contêiner com rolagem tem o
+        bug de posicionamento relativo ao contêiner em alguns navegadores móveis. */}
+    {previewIdx !== null && files[previewIdx] && createPortal(
+      <FotoLightbox fotos={fotosPreview} idx={previewIdx} onNavigate={setPreviewIdx} onClose={() => setPreviewIdx(null)} />,
+      document.body
+    )}
+    </>
   );
 };
 
