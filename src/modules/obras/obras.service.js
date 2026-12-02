@@ -1,6 +1,7 @@
 import { supabase } from '../../services/supabase';
 import { auditoriaService } from '../admin/auditoria.service';
 import { friendlyError } from '../../utils/friendlyError';
+import { exigirLinhasGravadas } from '../../utils/linhasGravadasPure';
 
 const gerarIdUnico = async () => {
   for (let i = 0; i < 30; i++) {
@@ -61,7 +62,12 @@ export const obrasService = {
   },
 
   atualizar: async (id, dados) => {
-    const res = await supabase.from('obras').update(dados).eq('id', id);
+    // RLS que recusa o UPDATE devolve zero linhas sem erro: sem conferir, a tela dizia
+    // "Obra atualizada" e nada mudava no banco (ver utils/linhasGravadasPure.js).
+    const res = exigirLinhasGravadas(
+      await supabase.from('obras').update(dados).eq('id', id).select('id'),
+      'Sem permissão para alterar esta obra.',
+    );
     if (!res.error) registrar({
       modulo: 'obras', acao: 'editou',
       entidadeTipo: 'obra', entidadeId: String(id),
@@ -73,7 +79,10 @@ export const obrasService = {
   },
 
   excluir: async (id) => {
-    const res = await supabase.from('obras').delete().eq('id', id);
+    const res = exigirLinhasGravadas(
+      await supabase.from('obras').delete().eq('id', id).select('id'),
+      'Sem permissão ou a obra já foi excluída.',
+    );
     if (!res.error) registrar({
       modulo: 'obras', acao: 'excluiu',
       entidadeTipo: 'obra', entidadeId: String(id),
