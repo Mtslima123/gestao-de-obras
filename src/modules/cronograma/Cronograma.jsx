@@ -28,7 +28,7 @@ import {
   carregarBlVisivel, carregarMesRef, mesAtualKey,
 } from './curvaFisica';
 import {
-  CriarLinhaModal, GerenciarLinhasModal, FeriadosModal,
+  CriarLinhaModal, GerenciarLinhasModal, EditarBaselineMensalModal, FeriadosModal,
   InformacoesProjetoModal, DataInicioProjetoModal,
 } from './cronogramaModais';
 import { GM_TOTAL, VIRT_MIN, XLSX_HEADER_STYLE, XLSX_GROUP_ROW_STYLE, XLSX_TOTAL_ROW_STYLE, XLSX_TITLE_STYLE, XLSX_SUBTITLE_STYLE, aplicarEstiloLinha, ColumnHeaderFilterMenu } from './cronogramaShared';
@@ -1009,6 +1009,9 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
   const blNome   = activeBL?.nome   || 'Linha de Base';
 
   const baselineDist = React.useMemo(() => {
+    if (!activeBL) return null;
+    if (activeBL.distManual && Object.keys(activeBL.distManual).length > 0)
+      return activeBL.distManual;
     if (!blEtapas) return null;
     const dist = computeMonthlyDist(blEtapas, computeCustoOrcadoMap(blEtapas, valorVinculadoMap));
     const agg = {};
@@ -1016,7 +1019,7 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
       Object.entries(d).forEach(([k, v]) => { agg[k] = (agg[k] || 0) + v; })
     );
     return agg;
-  }, [blEtapas]);
+  }, [activeBL, blEtapas, valorVinculadoMap]);
 
   const baselineTotal = baselineDist
     ? months.reduce((s, m) => s + (baselineDist[m.key] || 0), 0)
@@ -2408,6 +2411,7 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
   // Modais de cadastro (Criar/Gerenciar linha de base, feriados, info do projeto) são
   // mutuamente exclusivos: um único estado guarda qual está aberto (ou null).
   const [activeCadastroModal, setActiveCadastroModal] = React.useState(null);
+  const [blEditandoId, setBlEditandoId] = React.useState(null);
   const showCriar         = activeCadastroModal === 'criar';
   const showGerenciar     = activeCadastroModal === 'gerenciar';
   const showFeriados      = activeCadastroModal === 'feriados';
@@ -3212,7 +3216,7 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
   // Nomes já usados por linhas de base (para bloquear duplicados)
   const nomesUsados = baselines.map(x => (x.nome || '').trim().toLowerCase());
 
-  const criarLinha = (nome) => {
+  const criarLinha = (nome, distManual = null) => {
     if (nomesUsados.includes(nome.trim().toLowerCase())) {
       toast('Já existe uma linha de base com esse nome.', { tone: 'danger' });
       return;
@@ -3221,13 +3225,22 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
       id: 'BL-' + Date.now(),
       nome,
       criadaEm: new Date().toISOString().slice(0, 10),
-      etapas: etapas.map(e => ({ ...e })),
+      etapas: distManual ? [] : etapas.map(e => ({ ...e })),
+      ...(distManual ? { distManual } : {}),
     };
     const novas = [...baselines, nova];
     setBaselines(novas);
     salvarBaselines(obraSel, novas);
     salvarCronograma(obraSel, etapas, customCols, novas).then(handleSaveResult);
     toast(`Linha de base "${nome}" criada`, { tone: 'success', icon: 'check' });
+  };
+
+  const editarBaselineManual = (id, distManual) => {
+    const novas = baselines.map(b => b.id === id ? { ...b, distManual } : b);
+    setBaselines(novas);
+    salvarBaselines(obraSel, novas);
+    salvarCronograma(obraSel, etapas, customCols, novas).then(handleSaveResult);
+    toast('% mensais atualizados', { tone: 'success', icon: 'check' });
   };
 
   const atualizarLinha = (id, nome) => {
@@ -4148,9 +4161,20 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
           baselines={baselines}
           totalEtapas={etapas.length}
           nomesUsados={nomesUsados}
-          onClose={() => setShowCriar(false)}
+          months={months}
+          onClose={() => setActiveCadastroModal(null)}
           onCreate={criarLinha}
           onUpdate={atualizarLinha}
+          onCreateManual={(nome) => {
+            setActiveCadastroModal(null);
+            const id = 'BL-' + Date.now();
+            const nova = { id, nome, criadaEm: new Date().toISOString().slice(0, 10), etapas: [], distManual: {} };
+            const novas = [...baselines, nova];
+            setBaselines(novas);
+            salvarBaselines(obraSel, novas);
+            salvarCronograma(obraSel, etapas, customCols, novas).then(handleSaveResult);
+            setBlEditandoId(id);
+          }}
         />
       )}
 
@@ -4161,9 +4185,23 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
           onSelect={setBlVisivelId}
           onDuplicar={duplicarLinha}
           onExcluir={excluirLinha}
-          onClose={() => setShowGerenciar(false)}
+          onClose={() => setActiveCadastroModal(null)}
+          months={months}
+          onEditarManual={(id) => { setActiveCadastroModal(null); setBlEditandoId(id); }}
         />
       )}
+
+      {blEditandoId && (() => {
+        const blAlvo = baselines.find(b => b.id === blEditandoId);
+        return blAlvo ? (
+          <EditarBaselineMensalModal
+            baseline={blAlvo}
+            months={months}
+            onSave={(dist) => editarBaselineManual(blEditandoId, dist)}
+            onClose={() => setBlEditandoId(null)}
+          />
+        ) : null;
+      })()}
 
       {showFeriados && (
         <FeriadosModal cfg={feriadosCfg} onChange={saveFeriados} onClose={() => setShowFeriados(false)} />
