@@ -1,6 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { chaveLeitura, leituraValida, quandoFoiGuardado, reduzirReprogramacoes, VERSAO_CACHE, VALIDADE_CACHE_MS, VERSAO_FILA, itensParaEnviar, proximoAtraso, arquivoJaExiste, ehFalhaPassageira, itemDaFilaVencido, motivoDeFalhaAoGuardar, mensagemDeFalhaAoGuardar } from '../utils/offlinePure';
-import { mesesComReprogramacao } from '../modules/cronograma/scheduleEngine';
+import { chaveLeitura, leituraValida, quandoFoiGuardado, VERSAO_CACHE, VALIDADE_CACHE_MS, VERSAO_FILA, itensParaEnviar, proximoAtraso, arquivoJaExiste, ehFalhaPassageira, itemDaFilaVencido, motivoDeFalhaAoGuardar, mensagemDeFalhaAoGuardar } from '../utils/offlinePure';
 
 const AGORA = new Date(2026, 9, 2, 15, 0).getTime(); // 02/10/2026 15:00 (hora local)
 const reg = (extra = {}) => ({ userId: 'u1', versao: VERSAO_CACHE, salvoEm: AGORA - 60_000, dados: {}, ...extra });
@@ -46,27 +45,6 @@ describe('quandoFoiGuardado', () => {
   });
 });
 
-describe('reduzirReprogramacoes', () => {
-  const reps = [
-    { id: 'r1', nome: 'Rep. set', mesRef: '2026-09', criadaEm: '2026-09-28T10:00:00Z', etapas: [{ id: 1 }], custo: 10 },
-    { id: 'r2', nome: 'Antiga', criadaEm: '2026-08-15T10:00:00Z', etapas: [{ id: 1 }] },
-  ];
-
-  it('guarda só o cabeçalho, sem a cópia do cronograma', () => {
-    expect(reduzirReprogramacoes(reps)).toEqual([
-      { id: 'r1', nome: 'Rep. set', mesRef: '2026-09', criadaEm: '2026-09-28T10:00:00Z' },
-      { id: 'r2', nome: 'Antiga', mesRef: undefined, criadaEm: '2026-08-15T10:00:00Z' },
-    ]);
-  });
-
-  it('a Medição continua achando os mesmos meses reprogramados', () => {
-    expect(mesesComReprogramacao(reduzirReprogramacoes(reps))).toEqual(mesesComReprogramacao(reps));
-  });
-
-  it('aceita lista ausente', () => {
-    expect(reduzirReprogramacoes(undefined)).toEqual([]);
-  });
-});
 
 describe('fila de envio: itensParaEnviar', () => {
   const tipos = new Set(['foto']);

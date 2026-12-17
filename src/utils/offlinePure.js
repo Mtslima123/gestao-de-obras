@@ -33,11 +33,6 @@ export function quandoFoiGuardado(salvoEm, agora = Date.now()) {
   return mesmoDia ? `hoje às ${hora}` : `${dois(d.getDate())}/${dois(d.getMonth() + 1)} às ${hora}`;
 }
 
-// Cada reprogramação guarda uma cópia inteira do cronograma (~500 KB). A Medição só usa
-// mesRef/criadaEm (mesesComReprogramacao em scheduleEngine.js) e a seleção usa o id.
-export const reduzirReprogramacoes = (reps) =>
-  (reps || []).map(({ id, nome, mesRef, criadaEm }) => ({ id, nome, mesRef, criadaEm }));
-
 // ── Fila de envio (services/offlineQueue.js) ─────────────────────────────────────────
 
 // Mesmo papel do VERSAO_CACHE: item gravado num formato antigo fica parado em vez de ser

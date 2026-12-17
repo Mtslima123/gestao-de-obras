@@ -162,16 +162,13 @@ function A_() { return etapas.find(e => e.id === 'A'); }
 
 describe('Curva Física: montagem', () => {
   const base = { months, monthlyDist, valorVinculadoMap: vinculos, hojeKey: '2026-04' };
-  it('sem linha de base nem reprogramação cai no plano ao vivo', () => {
+  it('sem linha de base cai no plano ao vivo', () => {
     const c = montarCurva({ ...base, selMonKey: '2026-03' });
     expect(c.temDados).toBe(true);
     expect(c.temLB).toBe(false);
-    expect(c.temRep).toBe(false);
     expect(c.total).toBeCloseTo(320000);
     expect(c.selIdx).toBe(0);
     expect(c.todayIdx).toBe(1);
-    // Sem reprogramação, a série Reprogramado é o próprio plano ao vivo.
-    expect(c.series.repA).toEqual(c.series.rrA);
     expect(c.series.rrA[c.series.rrA.length - 1]).toBeCloseTo(100);
   });
   it('mês de referência desconhecido usa o último; hoje fora da obra vira -1', () => {
@@ -184,15 +181,12 @@ describe('Curva Física: montagem', () => {
     expect(vazio.temDados).toBe(false);
     expect(montarCurva({ months: [], monthlyDist: {}, selMonKey: '' }).temDados).toBe(false);
   });
-  it('linha de base escolhida entra, e a Reprogramação também, com nome', () => {
+  it('linha de base escolhida entra e gera diferença', () => {
     const atrasada = etapas.map(e => (e.isGroup ? e : { ...e, inicio: e.inicio + 28 }));
     const baselines = [{ id: 'BL1', nome: 'LB 1', criadaEm: '2026-01-01', etapas: atrasada }];
-    const reprogramacoes = [{ id: 'RP1', nome: 'Rep. fev', criadaEm: '2026-02-01', etapas: atrasada }];
-    const c = montarCurva({ ...base, selMonKey: '2026-03', baselines, blVisivelId: 'BL1', reprogramacoes, repVisivelId: 'RP1' });
+    const c = montarCurva({ ...base, selMonKey: '2026-03', baselines, blVisivelId: 'BL1' });
     expect(c.temLB).toBe(true);
-    expect(c.temRep).toBe(true);
     expect(c.lbNome).toBe('LB 1');
-    expect(c.repNome).toBe('Rep. fev');
     // A base está 4 semanas atrás do plano: o acumulado dela fica abaixo do real no começo.
     expect(c.series.blA[0]).toBeLessThan(c.series.rrA[0]);
     expect(c.series.difBL[0]).toBeGreaterThan(0);
@@ -207,13 +201,11 @@ describe('Curva Física: o que a tela mostra', () => {
   const baselines = [{ id: 'BL1', nome: 'LB 1', criadaEm: '2026-01-01', etapas }];
   const comLB = montarCurva({ months, monthlyDist, valorVinculadoMap: vinculos, baselines, blVisivelId: 'BL1', selMonKey: '2026-04', hojeKey: '2026-04' });
   const semLB = montarCurva({ months, monthlyDist, valorVinculadoMap: vinculos, selMonKey: '2026-04', hojeKey: '2026-04' });
-  const opcoes = { show: { bl: true, rep: true, real: true }, showBarras: true, showLinhas: true };
+  const opcoes = { show: { bl: true, real: true }, showBarras: true, showLinhas: true };
 
-  it('props dos gráficos: base e reprogramado só quando existem', () => {
+  it('props dos gráficos: base só quando existe', () => {
     const a = propsDosGraficos(semLB, opcoes);
     expect(a.curva1.baseline).toBeNull();
-    expect(a.curva1.reprogramado).toEqual([]);
-    expect(a.curva1.replanM).toEqual([]);
     expect(a.curva2.baselineA).toBeNull();
     expect(a.curva1.todayIdx).toBe(1);
     expect(a.curva2.selIdx).toBe(1);
@@ -223,30 +215,25 @@ describe('Curva Física: o que a tela mostra', () => {
     expect(b.curva1.showLines).toBe(true);
   });
   it('resumo: linhas da base só com base escolhida', () => {
-    expect(linhasDoResumo(semLB).map(l => l.id)).toEqual(['rep-m', 'rep-a', 'rr-m', 'rr-a', 'dif-rep']);
-    expect(linhasDoResumo(comLB).map(l => l.id)).toEqual(['lb-m', 'lb-a', 'rep-m', 'rep-a', 'rr-m', 'rr-a', 'dif-lb', 'dif-rep']);
+    expect(linhasDoResumo(semLB).map(l => l.id)).toEqual(['rr-m', 'rr-a']);
+    expect(linhasDoResumo(comLB).map(l => l.id)).toEqual(['lb-m', 'lb-a', 'rr-m', 'rr-a', 'dif-lb']);
     linhasDoResumo(comLB).forEach(l => expect(l.valores).toHaveLength(months.length));
   });
   it('produção do mês: grupos, valores do mês de referência e sinal da diferença', () => {
     const g = producaoDoMes(comLB);
-    expect(g.map(x => x.id)).toEqual(['lb', 'rep', 'real', 'dif']);
+    expect(g.map(x => x.id)).toEqual(['lb', 'real', 'dif']);
     expect(g[0].titulo).toBe('Linha de Base · LB 1');
-    expect(g[1].titulo).toBe('Reprogramação (plano atual)');
-    expect(g[2].linhas[1].valor).toBe(textoPct(comLB.series.rrA[1]));
+    expect(g[1].linhas[1].valor).toBe(textoPct(comLB.series.rrA[1]));
     const sem = producaoDoMes(semLB);
-    expect(sem.map(x => x.id)).toEqual(['rep', 'real', 'dif']);
-    expect(sem[2].linhas).toHaveLength(1);
+    expect(sem.map(x => x.id)).toEqual(['real']); // sem LB não há grupo de diferenças
   });
   it('título do bloco não repete a palavra que o nome já traz', () => {
     expect(tituloComNome('Linha de Base', 'LB 1')).toBe('Linha de Base · LB 1');
     expect(tituloComNome('Linha de Base', 'Linha de base 1')).toBe('Linha de base 1');
-    expect(tituloComNome('Reprogramação', 'Reprogramacao out/26')).toBe('Reprogramacao out/26');
-    expect(tituloComNome('Reprogramação', 'Fev')).toBe('Reprogramação · Fev');
-    expect(tituloComNome('Reprogramação', '')).toBe('Reprogramação');
   });
   it('resumo da comparação numa linha', () => {
-    expect(resumoDaComparacao(semLB, 'Abr/26')).toBe('Base: nenhuma · Reprogramação: nenhuma · Mês: Abr/26');
-    expect(resumoDaComparacao(comLB)).toBe('Base: LB 1 · Reprogramação: nenhuma');
+    expect(resumoDaComparacao(semLB, 'Abr/26')).toBe('Base: nenhuma · Mês: Abr/26');
+    expect(resumoDaComparacao(comLB)).toBe('Base: LB 1');
   });
   it('cor do número: zero apagado, desvio pelo sinal, demais pela linha', () => {
     expect(tomDoValor('marca', 12)).toBe('marca');

@@ -1,4 +1,4 @@
-import React from 'react';
+﻿import React from 'react';
 import { Icon } from '../../components/Icons';
 import { AppData } from '../../utils/data';
 import { supabase } from '../../services/supabase';
@@ -8,7 +8,7 @@ import { friendlyError } from '../../utils/friendlyError';
 import { isNetworkError, connectivity, useRetryOnReconnect } from '../../utils/connectivity';
 import { OfflineFallback } from '../../components/OfflineFallback';
 import { offlineCache } from '../../services/offlineCache';
-import { reduzirReprogramacoes } from '../../utils/offlinePure';
+
 import { SCurveChart } from './SCurveChart';
 import { SCurveChart2 } from './SCurveChart2';
 import { Modal, useToast } from '../../components/Modals';
@@ -24,12 +24,12 @@ import {
 } from './scheduleEngine';
 import MedicaoMensal from './MedicaoMensal';
 import {
-  computeCurvaSeries, defaultRepId, defaultBlId,
-  carregarBlVisivel, carregarRepVisivel, carregarMesRef, mesAtualKey,
+  computeCurvaSeries, defaultBlId,
+  carregarBlVisivel, carregarMesRef, mesAtualKey,
 } from './curvaFisica';
 import {
   CriarLinhaModal, GerenciarLinhasModal, FeriadosModal,
-  CriarReprogramacaoModal, GerenciarReprogramacoesModal, InformacoesProjetoModal, DataInicioProjetoModal,
+  InformacoesProjetoModal, DataInicioProjetoModal,
 } from './cronogramaModais';
 import { GM_TOTAL, VIRT_MIN, XLSX_HEADER_STYLE, XLSX_GROUP_ROW_STYLE, XLSX_TOTAL_ROW_STYLE, XLSX_TITLE_STYLE, XLSX_SUBTITLE_STYLE, aplicarEstiloLinha, ColumnHeaderFilterMenu } from './cronogramaShared';
 import { passaFiltrosDeColuna, USO_TIPO_COL, valorFiltroUso } from './filtroColunasPure';
@@ -913,7 +913,7 @@ const UsoTarefaView = ({ etapas, months, monthlyDist, obraId, obraNome = 'Projet
 };
 
 // ─── CurvaFisicaView — Curva S + Histograma ──────────────────────────────────
-const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthlyDist, realizedTotals, baselines, blVisivelId, onSelectBaseline, reprogramacoes, repVisivelId, onSelectReprogramacao, selMonKey, setSelMonKey, valorVinculadoMap = {}, onCommit, topbarH }) => {
+const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthlyDist, realizedTotals, baselines, blVisivelId, onSelectBaseline, selMonKey, setSelMonKey, valorVinculadoMap = {}, onCommit, topbarH }) => {
   const toast = useToast();
   // Largura da coluna Atividade da tabela "Distribuição por tarefa" — persistida por obra,
   // mesmo padrão de usoColW (Uso da Tarefa). Nomes de tarefa mais longos/curtos por obra
@@ -1022,50 +1022,8 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
     ? months.reduce((s, m) => s + (baselineDist[m.key] || 0), 0)
     : null;
 
-  // Reprogramação = retrato do cronograma salvo antes de reprogramar (snapshot congelado).
-  // Sem nenhuma selecionada, cai no cronograma vivo (mesmo comportamento de antes desta feature).
-  const activeRep = repVisivelId
-    ? (reprogramacoes?.find(r => r.id === repVisivelId) || null)
-    : null;
-  const repEtapas = activeRep?.etapas || null;
-  const repNome   = activeRep?.nome   || null;
-  const hasRep    = repEtapas != null;
-
-  // Distribuição por tarefa da Reprogramação (não agregada) — usada pela tabela "Distribuição
-  // por tarefa" quando uma reprogramação está selecionada, em vez da distribuição ao vivo.
-  const repMonthlyDistByTask = React.useMemo(() => {
-    if (!repEtapas) return null;
-    return computeMonthlyDist(repEtapas, computeCustoOrcadoMap(repEtapas, valorVinculadoMap));
-  }, [repEtapas]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const repDist = React.useMemo(() => {
-    if (!repMonthlyDistByTask) return null;
-    const agg = {};
-    Object.values(repMonthlyDistByTask).forEach(d =>
-      Object.entries(d).forEach(([k, v]) => { agg[k] = (agg[k] || 0) + v; })
-    );
-    return agg;
-  }, [repMonthlyDistByTask]);
-
-  const repTotal = repDist
-    ? months.reduce((s, m) => s + (repDist[m.key] || 0), 0)
-    : null;
-
-  // Mês de referência (selMonKey) vem por prop agora — persistido por obra no componente
-  // pai, para sobreviver à troca de sub-aba. Também decide sozinho qual Reprogramação
-  // comparar (a mais recente salva antes deste mês), pelo efeito logo abaixo.
-
-  // Marca quando o usuário mexe no seletor de reprogramação — inclusive escolher "Sem
-  // reprogramação". A partir daí, não auto-selecionamos mais a padrão.
-  const repTouched = React.useRef(false);
-  React.useEffect(() => {
-    if (!reprogramacoes.length) return;
-    // Respeita a escolha do usuário: só auto-seleciona quando ainda não há reprogramação
-    // escolhida E o usuário não interagiu com o seletor.
-    if (repVisivelId || repTouched.current) return;
-    const alvo = defaultRepId(reprogramacoes, selMonKey);
-    if (alvo !== repVisivelId) onSelectReprogramacao?.(alvo);
-  }, [selMonKey, reprogramacoes, repVisivelId]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Mês de referência (selMonKey) vem por prop — persistido por obra no componente pai,
+  // para sobreviver à troca de sub-aba.
 
   const [exportingPDF, setExportingPDF] = React.useState(false);
   const [pdfFormat, setPdfFormat] = React.useState('a3');
@@ -1125,7 +1083,7 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
   // Recomputa séries mensais (usadas no export e no render) — fórmula compartilhada com o
   // Dashboard Executivo em ./curvaFisica.js.
   const computeSeries = () => computeCurvaSeries({
-    months, planned: filteredPlanned, baselineDist, repDist: hasRep ? repDist : null,
+    months, planned: filteredPlanned, baselineDist,
   });
 
   const exportExcel = () => {
@@ -1133,7 +1091,7 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
       const XLSX = mod.utils ? mod : mod.default; // interop: xlsx-js-style não expõe named exports estáticos como o `xlsx`
       try {
       const wb = XLSX.utils.book_new();
-      const { blM, blA, repM, repA, rrM, rrA, difBL, difRep } = computeSeries();
+      const { blM, blA, rrM, rrA, difBL } = computeSeries();
       // Valores aqui já vêm em "pontos percentuais" (0..100, ex.: 18.64 = 18,64%) — pra
       // usar o formato nativo de porcentagem do Excel ('0.00%', que multiplica por 100 na
       // exibição) é preciso converter pra fração antes (mesmo padrão já usado nos outros
@@ -1144,9 +1102,7 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
       const titulo   = [`Curva Física · ${obraNome}`];
       const subtitulo = [`Gerado em ${new Date().toLocaleDateString('pt-BR')}`];
 
-      // Sheet 1 — Resumo Mensal (mesma estrutura em faixas coloridas do PDF: cada série —
-      // Linha de Base / Reprogramação / Real+Reprogramado / Diferenças — tem uma linha de
-      // faixa (band) seguida das linhas Mensal/Acumulado).
+      // Sheet 1 — Resumo Mensal (Linha de Base / Real / Diferenças).
       if (expSel.resumo) {
         const HEADER_ROW = 3;
         const bandRow = (label) => [label, ...cabMeses.map(() => '')];
@@ -1156,25 +1112,20 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
           bandRow(blEtapas ? blNome : 'Linha de Base'),
           ['Mensal',    ...blM.map(frac)],
           ['Acumulado', ...blA.map(frac)],
-          bandRow(hasRep ? repNome : 'Reprogramação'),
-          ['Mensal',    ...repM.map(frac)],
-          ['Acumulado', ...repA.map(frac)],
-          bandRow('Real + Reprogramado'),
+          bandRow('Real'),
           ['Mensal',    ...rrM.map(frac)],
           ['Acumulado', ...rrA.map(frac)],
           bandRow('Diferenças'),
-          ['Dif. vs LB Acum.',   ...difBL.map(frac)],
-          ['Dif. vs Rep. Acum.', ...difRep.map(frac)],
+          ['Dif. vs LB Acum.', ...difBL.map(frac)],
         ];
         const ws = XLSX.utils.aoa_to_sheet(rows);
         const bandStyles = [
-          { row: 4,  rgb: '102B54' }, // Linha de Base — navy (mesma cor do PDF: [16,43,84])
-          { row: 7,  rgb: '1C4584' }, // Reprogramação — azul da marca ([28,69,132])
-          { row: 10, rgb: '15803D' }, // Real + Reprogramado — verde ([21,128,61])
-          { row: 13, rgb: '475569' }, // Diferenças — cinza ([71,85,105])
+          { row: 4,  rgb: '102B54' }, // Linha de Base — navy
+          { row: 7,  rgb: '15803D' }, // Real — verde
+          { row: 10, rgb: '475569' }, // Diferenças — cinza
         ];
         const bandRowIdx = new Set(bandStyles.map(b => b.row));
-        for (let R = HEADER_ROW + 1; R <= HEADER_ROW + 12; R++) {
+        for (let R = HEADER_ROW + 1; R <= HEADER_ROW + 9; R++) {
           if (bandRowIdx.has(R)) continue;
           for (let C = 1; C <= cabMeses.length; C++) {
             const addr = XLSX.utils.encode_cell({ r: R, c: C });
@@ -1316,7 +1267,7 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
       }
 
       // ── Tabela 1: Resumo Mensal ─────────────────────────────────────────
-      const { blM, blA, repM, repA, rrM, rrA, difBL, difRep } = computeSeries();
+      const { blM, blA, rrM, rrA, difBL } = computeSeries();
       const fmt      = v => v != null ? v.toFixed(2) + '%' : '—';
       const cabMeses = months.map(m => m.label);
       const nColRes  = 1 + months.length;
@@ -1328,15 +1279,11 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
           grpRow(blEtapas ? blNome : 'Linha de Base', [16, 43, 84]),
           ['Mensal',    ...blM.map(fmt)],
           ['Acumulado', ...blA.map(fmt)],
-          grpRow(hasRep ? repNome : 'Reprogramação', [28, 69, 132]),
-          ['Mensal',    ...repM.map(fmt)],
-          ['Acumulado', ...repA.map(fmt)],
-          grpRow('Real + Reprogramado', [21, 128, 61]),
+          grpRow('Real', [21, 128, 61]),
           ['Mensal',    ...rrM.map(fmt)],
           ['Acumulado', ...rrA.map(fmt)],
           grpRow('Diferenças', [71, 85, 105]),
-          ['Dif. vs LB Acum.',  ...difBL.map(fmt)],
-          ['Dif. vs Rep. Acum.', ...difRep.map(fmt)],
+          ['Dif. vs LB Acum.', ...difBL.map(fmt)],
         ],
         theme: 'grid',
         headStyles: { fillColor: BRAND, textColor: 255, fontSize: 7, fontStyle: 'bold', halign: 'center' },
@@ -1473,9 +1420,8 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
   const now = new Date();
   const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 
-  // Séries acumuladas para o gráfico (mesmas do Resumo Mensal): Linha de Base (blA),
-  // Reprogramado (repA) e Real (rrA = plano ao vivo). Cada uma com toggle de exibição.
-  const { blM: seriesPrevistoM, blA: seriesBaselineFull, repA: seriesReprog, rrA: seriesReal, repM: monthlyPctSeries, rrM: seriesExecM } = computeSeries();
+  // Séries acumuladas para o gráfico (mesmas do Resumo Mensal): Linha de Base (blA) e Real (rrA).
+  const { blM: seriesPrevistoM, blA: seriesBaselineFull, rrA: seriesReal, rrM: seriesExecM } = computeSeries();
   const seriesBaseline = baselineDist ? seriesBaselineFull : null;
   const todayIdx = months.findIndex(m => m.key === todayKey);
   // Curva 2 (faseada): índice do mês de referência (corte). A série é a "Real + Reprogramado"
@@ -1501,16 +1447,11 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
           <option value="">Sem linha de base</option>
           {baselines.map(b => <option key={b.id} value={b.id}>{b.nome}</option>)}
         </select>
-        <select className="input" style={{ minWidth: 180 }} value={repVisivelId || ''}
-          onChange={e => { repTouched.current = true; onSelectReprogramacao?.(e.target.value || null); }} title="Reprogramação comparada na Curva Física">
-          <option value="">Sem reprogramação</option>
-          {reprogramacoes.map(r => <option key={r.id} value={r.id}>{r.nome}</option>)}
-        </select>
         <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-soft)' }}>Mês de referência:</span>
           <select className="input" style={{ minWidth: 140 }} value={selMonKey}
             onChange={e => setSelMonKey(e.target.value)}
-            title="Escolhe automaticamente a Reprogramação mais recente anterior a este mês">
+            title="Mês de referência para o corte da Curva S">
             {months.map(m => <option key={m.key} value={m.key}>{m.label}</option>)}
           </select>
         </span>
@@ -1592,7 +1533,6 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
               return (
                 <>
                   {legItem('real', '#16a34a', false, 'Real')}
-                  {legItem('rep', 'var(--brand)', false, 'Reprogramado', hasRep)}
                   {legItem('bl', '#94a3b8', true, 'Linha de Base', !!seriesBaseline)}
                 </>
               );
@@ -1615,12 +1555,9 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
           {curvaSel === 'c1' ? (
             <SCurveChart
               months={months}
-              reprogramado={hasRep ? seriesReprog : []}
               real={seriesReal}
               baseline={seriesBaseline}
-              monthlyPct={monthlyPctSeries}
               previstoM={seriesPrevistoM}
-              replanM={hasRep ? monthlyPctSeries : []}
               execM={seriesExecM}
               showBarras={showBarras}
               showLines={showLinhas}
@@ -1650,35 +1587,13 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
         <div className="card-header">
           <div>
             <div className="card-title">Resumo Mensal</div>
-            <div className="card-subtitle">Linha de Base · Reprogramação · Real · Desvios</div>
+            <div className="card-subtitle">Linha de Base · Real · Desvios</div>
           </div>
         </div>
         <div className="card-body" style={{ padding: 0, overflowX: 'auto' }}>
           {(() => {
             const hasBL  = baselineDist != null;
-            const refBLT = baselineTotal || total || 1;
-            const refRep = total || 1;
-
-            // Séries por mês
-            let apBL = 0, apRep = 0, apRR = 0;
-            const blM=[], blA=[], repM=[], repA=[], rrM=[], rrA=[], difBL=[], difRep=[];
-
-            months.forEach(m => {
-              const vBL  = hasBL ? (baselineDist[m.key] || 0) : 0;
-              const vRep = hasRep ? (repDist[m.key] || 0) : (filteredPlanned[m.key] || 0);
-              // Real = distribuição planejada AO VIVO (momento atual) — mesmo % da coluna
-              // "% do total" no Uso da Tarefa; não copia o reprogramado selecionado.
-              const vRR  = filteredPlanned[m.key] || 0;
-              apBL += vBL; apRep += vRep; apRR += vRR;
-              blM.push(vBL  / refBLT * 100);
-              blA.push(apBL / refBLT * 100);
-              repM.push(vRep / refRep * 100);
-              repA.push(apRep / refRep * 100);
-              rrM.push(vRR  / refRep * 100);
-              rrA.push(apRR / refRep * 100);
-              difBL.push(hasBL ? rrA[rrA.length-1] - blA[blA.length-1] : null);
-              difRep.push(rrA[rrA.length-1] - repA[repA.length-1]);
-            });
+            const { blM, blA, rrM, rrA, difBL } = computeSeries();
 
             // Índice do mês selecionado para a coluna Produção
             const rawIdx  = months.findIndex(m => m.key === selMonKey);
@@ -1921,22 +1836,8 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
                     {monCells(hasBL ? blA : months.map(() => null), fmt1, 'var(--brand)', true)}
                   </tr>
 
-                  {/* ── Reprogramação ── */}
-                  {bandLabelRow(hasRep ? repNome : 'Reprogramação Mês Anterior',
-                    { ...grpHdrBlue, borderTop: '2px solid rgba(255,255,255,0.2)' })}
-                  <tr>
-                    <td style={tdAct(false)}><span style={ellipsisSpan}>Mensal</span></td>
-                    {prodCell(repM, fmt1, 'var(--text)', false)}
-                    {monCells(repM, fmt1, 'var(--text)', false)}
-                  </tr>
-                  <tr>
-                    <td style={tdAct(true)}><span style={ellipsisSpan}>Acumulado</span></td>
-                    {prodCell(repA, fmt1, 'var(--text)', true)}
-                    {monCells(repA, fmt1, 'var(--text)', true)}
-                  </tr>
-
                   {/* ── Real ── */}
-                  {bandLabelRow('Real + Reprogramado',
+                  {bandLabelRow('Real',
                     { ...grpHdrGreen, borderTop: '2px solid rgba(255,255,255,0.2)' })}
                   <tr>
                     <td style={tdAct(false)}><span style={ellipsisSpan}>Mensal</span></td>
@@ -1959,11 +1860,6 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
                       {monCells(difBL, fmtD, 'desvio', false)}
                     </tr>
                   )}
-                  <tr>
-                    <td style={tdAct(false)}><span style={ellipsisSpan}>Dif. em relação ao Reprogramado — Acumulado</span></td>
-                    {prodCell(difRep, fmtD, 'desvio', false)}
-                    {monCells(difRep, fmtD, 'desvio', false)}
-                  </tr>
                 </tbody>
               </table>
             );
@@ -2287,16 +2183,7 @@ function salvarBaselines(obraId, bls) {
   catch (err) { logger.warn('sem espaco pra copia local das linhas de base', { module: 'cronograma', obraId, err }); }
 }
 
-// ─── Helpers de Reprogramação (retrato do cronograma antes de reprogramar) ──
-function carregarReprogramacoes(obraId) {
-  try { return JSON.parse(localStorage.getItem(`cronograma_reprogramacoes_${obraId}`)) || []; }
-  catch { return []; }
-}
-function salvarReprogramacoesLocal(obraId, reps) {
-  try { localStorage.setItem(`cronograma_reprogramacoes_${obraId}`, JSON.stringify(reps)); }
-  catch (err) { logger.warn('sem espaco pra copia local das reprogramacoes', { module: 'cronograma', obraId, err }); }
-}
-// defaultRepId/defaultBlId e a seleção visível da Curva (carregarBlVisivel etc.) moram
+// defaultBlId e a seleção visível da Curva (carregarBlVisivel etc.) moram
 // em ./curvaFisica.js — o Dashboard Executivo usa as mesmas regras.
 
 // updated_at que acreditamos ser o vigente por obra (última carga ou último save nosso).
@@ -2328,15 +2215,15 @@ async function salvarCronograma(obraId, ...resto) {
   finally { _gravacoesEmAndamento[obraId] -= 1; }
 }
 
-async function gravarCronograma(obraId, etapas, customCols, baselines, reprogramacoes, feriados) {
+async function gravarCronograma(obraId, etapas, customCols, baselines, feriados) {
   if (_cronDoAparelho[obraId]) return { error: null, somenteLeitura: true };
   const nowISO = new Date().toISOString();
-  const payload = { etapas, custom_cols: customCols, baselines, reprogramacoes, updated_at: nowISO };
+  const payload = { etapas, custom_cols: customCols, baselines, reprogramacoes: [], updated_at: nowISO };
   // Feriados só entram no payload quando fornecidos (edição de feriados). Assim os saves
   // de etapas não sobrescrevem a config de feriados já gravada na obra.
   if (feriados !== undefined) payload.feriados = feriados;
   const expected = _cronSavedAt[obraId];
-  const outros = { customCols, baselines, reprogramacoes, feriados };
+  const outros = { customCols, baselines, feriados };
 
   // ── Caminho rápido: manda só as etapas que mudaram ────────────────────────
   // O array inteiro tem 497 kB na maior obra; subir tudo para mexer numa célula era
@@ -2516,26 +2403,17 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
   const [customCols,   setCustomCols]   = React.useState(() => D.cronogramaCustomCols || []);
   const [baselines,    setBaselines]    = React.useState(() => carregarBaselines(defaultObraId || ''));
   const [blVisivelId,  setBlVisivelId]  = React.useState(() => carregarBlVisivel(defaultObraId || '') ?? defaultBlId(carregarBaselines(defaultObraId || '')));
-  const [reprogramacoes, setReprogramacoes] = React.useState(() => carregarReprogramacoes(defaultObraId || ''));
-  const [repVisivelId,   setRepVisivelId]   = React.useState(() => carregarRepVisivel(defaultObraId || '') ?? defaultRepId(carregarReprogramacoes(defaultObraId || '')));
-  // Mês de referência da Curva Física — persistido por obra pelo mesmo motivo de blVisivelId/
-  // repVisivelId: a view "curva" é desmontada ao trocar de sub-aba, perdendo estado local.
+  // Mês de referência da Curva Física — persistido por obra para sobreviver à troca de sub-aba.
   const [selMonKey,      setSelMonKey]      = React.useState(() => carregarMesRef(defaultObraId || '') || mesAtualKey());
-  // Modais de cadastro (Criar/Gerenciar linha de base, reprogramação, feriados, info do
-  // projeto) são mutuamente exclusivos: um único estado guarda qual está aberto (ou null),
-  // então abrir um sempre fecha o anterior — antes cada um tinha seu próprio boolean e dava
-  // pra abrir vários ao mesmo tempo (bug relatado: telas empilhadas, Escape/scroll quebrados).
+  // Modais de cadastro (Criar/Gerenciar linha de base, feriados, info do projeto) são
+  // mutuamente exclusivos: um único estado guarda qual está aberto (ou null).
   const [activeCadastroModal, setActiveCadastroModal] = React.useState(null);
   const showCriar         = activeCadastroModal === 'criar';
-  const showCriarRep      = activeCadastroModal === 'criarRep';
-  const showGerenciarRep  = activeCadastroModal === 'gerenciarRep';
   const showGerenciar     = activeCadastroModal === 'gerenciar';
   const showFeriados      = activeCadastroModal === 'feriados';
   const showProjInfo      = activeCadastroModal === 'projInfo';
   const showDataInicio    = activeCadastroModal === 'dataInicio';
   const setShowCriar        = (v) => setActiveCadastroModal(v ? 'criar' : null);
-  const setShowCriarRep     = (v) => setActiveCadastroModal(v ? 'criarRep' : null);
-  const setShowGerenciarRep = (v) => setActiveCadastroModal(v ? 'gerenciarRep' : null);
   const setShowGerenciar    = (v) => setActiveCadastroModal(v ? 'gerenciar' : null);
   const setShowFeriados     = (v) => setActiveCadastroModal(v ? 'feriados' : null);
   const setShowProjInfo     = (v) => setActiveCadastroModal(v ? 'projInfo' : null);
@@ -2923,14 +2801,13 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
           offlineCache.ler('pavimentos', obraSel),
         ]);
         if (cancelled || !pacote) return false;
-        const { etapas: etps, feriados, reprogramacoes: reps = [] } = pacote.dados;
+        const { etapas: etps, feriados } = pacote.dados;
         // Vínculos que já chegaram do banco nesta carga (o efeito deles corre em paralelo)
         // ficam; senão entram os guardados, ou nenhum (não herda os da obra anterior).
         const vincDoBanco = vinculosOrigemRef.current.obra === obraSel && vinculosOrigemRef.current.doBanco;
         _cronDoAparelho[obraSel] = { etapas: true, vinculos: !vincDoBanco };
         setEtapas(etps);
         setBaselines([]);
-        setReprogramacoes(reps);
         if (feriados) setFeriadosCfg(feriados);
         if (!vincDoBanco) {
           setVinculos(vinc ? vinc.dados.vinculos : []);
@@ -2948,7 +2825,6 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
         histRowHeightsRef.current = [lerRowHeightsLS(obraSel)];
         hidxRef.current = 0;
         setBlVisivelId(carregarBlVisivel(obraSel) ?? defaultBlId([]));
-        setRepVisivelId(carregarRepVisivel(obraSel) ?? defaultRepId(reps));
         setSelMonKey(carregarMesRef(obraSel) || mesAtualKey());
         definirErroRede(null);
         setDadosDoAparelho(pacote.salvoEm);
@@ -2961,7 +2837,6 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
         setEtapas(cached.etapas);
         setCustomCols(cached.customCols);
         setBaselines(cached.baselines);
-        setReprogramacoes(cached.reprogramacoes || []);
         setVinculos(cached.vinculos);
         setOrcamentoItensMap(cached.orcamentoItensMap);
         vinculosOrigemRef.current = { obra: obraSel, doBanco: true };
@@ -2972,7 +2847,6 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
         histRowHeightsRef.current = [lerRowHeightsLS(obraSel)];
         hidxRef.current = 0;
         setBlVisivelId(carregarBlVisivel(obraSel) ?? defaultBlId(cached.baselines || []));
-        setRepVisivelId(carregarRepVisivel(obraSel) ?? defaultRepId(cached.reprogramacoes || []));
         setSelMonKey(carregarMesRef(obraSel) || mesAtualKey());
         definirErroRede(null); // erro de rede de outra obra não vale pra esta
         // O cache da sessão só guarda o que veio do banco (ver efeito espelho abaixo).
@@ -3052,10 +2926,6 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
         const bls = db.baselines?.length ? db.baselines : carregarBaselines(obraSel);
         setBaselines(bls);
         if (db.baselines?.length) salvarBaselines(obraSel, db.baselines);
-        const reps = db.reprogramacoes?.length ? db.reprogramacoes : carregarReprogramacoes(obraSel);
-        setReprogramacoes(reps);
-        if (db.reprogramacoes?.length) salvarReprogramacoesLocal(obraSel, db.reprogramacoes);
-        setRepVisivelId(carregarRepVisivel(obraSel) ?? defaultRepId(reps));
         setBlVisivelId(carregarBlVisivel(obraSel) ?? defaultBlId(bls));
         // Base do diff do save incremental: as mesmas etapas e os mesmos `outros` que o
         // próximo salvarCronograma vai receber. Montado aqui, e não no carregarCronogramaDB,
@@ -3064,7 +2934,6 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
         _cronSavedSnap[obraSel] = snapshotEtapas(etapasDB, {
           customCols: db.custom_cols?.length ? db.custom_cols : customCols,
           baselines: bls,
-          reprogramacoes: reps,
           feriados: undefined,
         });
         // Feriados: DB é a fonte de verdade quando tem conteúdo; senão mantém o valor do
@@ -3080,7 +2949,6 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
           offlineCache.gravar('cronograma', obraSel, {
             etapas: etapasDB,
             feriados: feriadosDoBanco ? db.feriados : lerFeriadosLS(obraSel),
-            reprogramacoes: reduzirReprogramacoes(reps),
           });
         }
       } else {
@@ -3094,9 +2962,6 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
         hidxRef.current = 0;
         const blsMock = carregarBaselines(obraSel);
         setBaselines(blsMock);
-        const reps = carregarReprogramacoes(obraSel);
-        setReprogramacoes(reps);
-        setRepVisivelId(carregarRepVisivel(obraSel) ?? defaultRepId(reps));
         setBlVisivelId(carregarBlVisivel(obraSel) ?? defaultBlId(blsMock));
       }
       setSelMonKey(carregarMesRef(obraSel) || mesAtualKey());
@@ -3122,12 +2987,11 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
   // gravações na próxima visita como se fosse o cronograma completo do banco.
   React.useEffect(() => {
     if (loadedObraId && loadedObraId === obraSel && !cronogramaErro && !dadosDoAparelho) {
-      _cronCache[loadedObraId] = { etapas, customCols, baselines, reprogramacoes, vinculos, orcamentoItensMap };
+      _cronCache[loadedObraId] = { etapas, customCols, baselines, vinculos, orcamentoItensMap };
     }
-  }, [etapas, customCols, baselines, reprogramacoes, vinculos, orcamentoItensMap, loadedObraId, obraSel, cronogramaErro, dadosDoAparelho]);
+  }, [etapas, customCols, baselines, vinculos, orcamentoItensMap, loadedObraId, obraSel, cronogramaErro, dadosDoAparelho]);
 
-  // Persiste a seleção visível da Curva (Linha de Base / Reprogramação) por obra, para
-  // sobreviver a troca de aba e ao recarregar o app. Só grava após a carga concluir.
+  // Persiste a seleção visível da Linha de Base por obra, para sobreviver a troca de aba.
   React.useEffect(() => {
     if (!obraSel || loadedObraId !== obraSel) return;
     try {
@@ -3135,14 +2999,6 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
       else localStorage.removeItem('crono_bl_visivel_' + obraSel);
     } catch { /* ignore */ }
   }, [blVisivelId, obraSel, loadedObraId]);
-
-  React.useEffect(() => {
-    if (!obraSel || loadedObraId !== obraSel) return;
-    try {
-      if (repVisivelId) localStorage.setItem('crono_rep_visivel_' + obraSel, repVisivelId);
-      else localStorage.removeItem('crono_rep_visivel_' + obraSel);
-    } catch { /* ignore */ }
-  }, [repVisivelId, obraSel, loadedObraId]);
 
   React.useEffect(() => {
     if (!obraSel || loadedObraId !== obraSel) return;
@@ -3348,17 +3204,17 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
     // Também quando a tela mostra o pacote do aparelho: troca pelos dados atuais do banco.
     if (erroRedeRef.current || _cronDoAparelho[obraSel]) { recarregarCronograma(); return; }
     if (savePendenteRef.current && savePendenteRef.current === obraSel && loadedObraId === obraSel) {
-      salvarCronograma(obraSel, etapas, customCols, baselines, reprogramacoes, feriadosCfg).then(handleSaveResult);
+      salvarCronograma(obraSel, etapas, customCols, baselines, feriadosCfg).then(handleSaveResult);
     }
   });
 
   // Handlers de linha de base
-  // Nomes já usados por linhas de base e reprogramações (para bloquear duplicados, sem diferenciar tipo)
-  const nomesUsados = [...baselines, ...reprogramacoes].map(x => (x.nome || '').trim().toLowerCase());
+  // Nomes já usados por linhas de base (para bloquear duplicados)
+  const nomesUsados = baselines.map(x => (x.nome || '').trim().toLowerCase());
 
   const criarLinha = (nome) => {
     if (nomesUsados.includes(nome.trim().toLowerCase())) {
-      toast('Já existe uma linha de base ou reprogramação com esse nome.', { tone: 'danger' });
+      toast('Já existe uma linha de base com esse nome.', { tone: 'danger' });
       return;
     }
     const nova = {
@@ -3370,7 +3226,7 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
     const novas = [...baselines, nova];
     setBaselines(novas);
     salvarBaselines(obraSel, novas);
-    salvarCronograma(obraSel, etapas, customCols, novas, reprogramacoes).then(handleSaveResult);
+    salvarCronograma(obraSel, etapas, customCols, novas).then(handleSaveResult);
     toast(`Linha de base "${nome}" criada`, { tone: 'success', icon: 'check' });
   };
 
@@ -3382,7 +3238,7 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
     );
     setBaselines(novas);
     salvarBaselines(obraSel, novas);
-    salvarCronograma(obraSel, etapas, customCols, novas, reprogramacoes).then(handleSaveResult);
+    salvarCronograma(obraSel, etapas, customCols, novas).then(handleSaveResult);
     toast(`Linha de base "${nome}" atualizada`, { tone: 'success', icon: 'check' });
   };
 
@@ -3390,7 +3246,7 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
     const novas = baselines.filter(b => b.id !== id);
     setBaselines(novas);
     salvarBaselines(obraSel, novas);
-    salvarCronograma(obraSel, etapas, customCols, novas, reprogramacoes).then(handleSaveResult);
+    salvarCronograma(obraSel, etapas, customCols, novas).then(handleSaveResult);
     if (blVisivelId === id) setBlVisivelId(null);
     toast('Linha de base excluída', { tone: 'neutral', icon: 'check' });
   };
@@ -3406,46 +3262,14 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
     const novas = [...baselines, copia];
     setBaselines(novas);
     salvarBaselines(obraSel, novas);
-    salvarCronograma(obraSel, etapas, customCols, novas, reprogramacoes).then(handleSaveResult);
+    salvarCronograma(obraSel, etapas, customCols, novas).then(handleSaveResult);
     toast(`"${copia.nome}" criada`, { tone: 'success', icon: 'check' });
-  };
-
-  // Handlers de reprogramação (retrato imutável — sem sobrescrever/duplicar)
-  // mesRef ("AAAA-MM"): amarra a reprogramação a um mês do cronograma, pra tela de
-  // criação saber quais meses ainda não têm reprogramação (ver CriarReprogramacaoModal).
-  const criarReprogramacao = (nome, mesRef) => {
-    if (nomesUsados.includes(nome.trim().toLowerCase())) {
-      toast('Já existe uma linha de base ou reprogramação com esse nome.', { tone: 'danger' });
-      return;
-    }
-    const nova = {
-      id: 'RP-' + Date.now(),
-      nome,
-      criadaEm: new Date().toISOString().slice(0, 10),
-      ...(mesRef ? { mesRef } : {}),
-      etapas: etapas.map(e => ({ ...e })),
-    };
-    const novas = [...reprogramacoes, nova];
-    setReprogramacoes(novas);
-    salvarReprogramacoesLocal(obraSel, novas);
-    salvarCronograma(obraSel, etapas, customCols, baselines, novas).then(handleSaveResult);
-    setRepVisivelId(nova.id);
-    toast(`Reprogramação "${nome}" salva`, { tone: 'success', icon: 'check' });
-  };
-
-  const excluirReprogramacao = (id) => {
-    const novas = reprogramacoes.filter(r => r.id !== id);
-    setReprogramacoes(novas);
-    salvarReprogramacoesLocal(obraSel, novas);
-    salvarCronograma(obraSel, etapas, customCols, baselines, novas).then(handleSaveResult);
-    if (repVisivelId === id) setRepVisivelId(defaultRepId(novas));
-    toast('Reprogramação excluída', { tone: 'neutral', icon: 'check' });
   };
 
   const handleCustomColsChange = (novasCols) => {
     setCustomCols(novasCols);
     D.cronogramaCustomCols = novasCols;
-    salvarCronograma(obraSel, etapas, novasCols, baselines, reprogramacoes).then(handleSaveResult);
+    salvarCronograma(obraSel, etapas, novasCols, baselines).then(handleSaveResult);
   };
 
   // Exibir/ocultar coluna na Lista — entra no histórico de undo/redo (ver commit acima).
@@ -3468,7 +3292,7 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
 
   // Etapas da baseline visível (null = nenhuma)
   const baselineEtapas = blVisivelId
-    ? ((baselines.find(b => b.id === blVisivelId)?.etapas) || (reprogramacoes.find(r => r.id === blVisivelId)?.etapas) || null)
+    ? (baselines.find(b => b.id === blVisivelId)?.etapas || null)
     : null;
 
   const obra       = obras.find(o => o.id === obraSel) || obras[0];
@@ -3628,7 +3452,7 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
     D.cronograma[obraSel] = clean;
     // O toast reflete o RESULTADO real da persistência (após o await), não a intenção.
     agendarGravacao(async () => {
-      const res = await salvarCronograma(obraSel, clean, colsSnap, baselines, reprogramacoes, opts.feriados);
+      const res = await salvarCronograma(obraSel, clean, colsSnap, baselines, opts.feriados);
       const falhou = handleSaveResult(res);
       await processarAcoesVinculo(clean, !falhou);
       if (falhou) return;   // conflito ou erro: sempre avisa (mesmo em save silencioso)
@@ -3675,9 +3499,8 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
   // Reancora o cronograma inteiro numa nova data de início: desloca `inicio` (e a
   // restrição de data, se houver) de TODA tarefa pelo mesmo número de dias. Um
   // deslocamento uniforme preserva durações e a ordem das dependências exatamente
-  // (não precisa reagendar via scheduleEngine) — e não toca em `baselines`/
-  // `reprogramacoes`, que são fotos do planejamento anterior e devem continuar
-  // valendo como estavam.
+  // (não precisa reagendar via scheduleEngine) — e não toca em baselines, que são
+  // fotos do planejamento anterior e devem continuar valendo como estavam.
   const alterarDataInicioProjeto = (deltaDias) => {
     if (readOnly || !deltaDias) return;
     commit(etapas.map(e => ({
@@ -3718,7 +3541,7 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
     D.cronogramaCustomCols = colsSnap;
     focarAposHistorico(prev, snap, prev);   // a ação desfeita é a que gerou `prev`
     agendarGravacao(async () => {
-      const falhou = handleSaveResult(await salvarCronograma(obraSel, snap, colsSnap, baselines, reprogramacoes, feriadosSnap));
+      const falhou = handleSaveResult(await salvarCronograma(obraSel, snap, colsSnap, baselines, feriadosSnap));
       // Desfazer a exclusão antes de ela ser gravada: a tarefa volta em `snap` e os vínculos dela
       // não são mexidos (processarAcoesVinculo só ajusta os de tarefa ausente do que foi gravado).
       await processarAcoesVinculo(snap, !falhou);
@@ -3748,7 +3571,7 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
     D.cronogramaCustomCols = colsSnap;
     focarAposHistorico(prev, snap, histRef.current[hidxRef.current]);   // a ação refeita gerou este snapshot
     agendarGravacao(async () => {
-      const falhou = handleSaveResult(await salvarCronograma(obraSel, snap, colsSnap, baselines, reprogramacoes, feriadosSnap));
+      const falhou = handleSaveResult(await salvarCronograma(obraSel, snap, colsSnap, baselines, feriadosSnap));
       await processarAcoesVinculo(snap, !falhou);
     });
     toast('Ação refeita', { tone: 'neutral', icon: 'check' });
@@ -3907,7 +3730,7 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
                 key={obraSel}
                 etapas={etapas} onCommit={commit} readOnly={readOnly}
                 wbsMap={wbsMap} groupVals={groupVals} succMap={succByIdAll} feriadosCfg={feriadosCfg}
-                baselines={baselines} reprogramacoes={reprogramacoes}
+                baselines={baselines}
                 blVisivelId={blVisivelId} onSelectBaseline={setBlVisivelId} baselineEtapas={baselineEtapas}
                 undo={undo} redo={redo}
                 canUndo={hidxRef.current > 0} canRedo={hidxRef.current < histRef.current.length - 1}
@@ -3925,7 +3748,6 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
                 key={obraSel}
                 etapas={etapas} months={months} monthlyDist={monthlyDist} valorVinculadoMap={valorVinculadoMapFull}
                 baselines={baselines} blVisivelId={blVisivelId} onSelectBaseline={setBlVisivelId}
-                reprogramacoes={reprogramacoes} repVisivelId={repVisivelId} onSelectReprogramacao={setRepVisivelId}
                 selMonKey={selMonKey} setSelMonKey={setSelMonKey}
               />
             </React.Suspense>
@@ -4023,10 +3845,9 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
                       </div>
                       <div className="card-body" style={{ padding: 0, flex: 1, minHeight: 0, overflow: 'hidden' }}>
                         <GanttInterativo key={obraSel} obraId={obraSel} posicaoRef={posicaoTelaRef}etapas={etapas} vinculos={vinculos} rowNumberMap={rowNumberMap} onCommit={commit} onConflitoOk={darOkConflitos} onConflitoOkDesfazer={desfazerOkConflito} undo={undo} redo={redo} canUndo={hidxRef.current > 0} canRedo={hidxRef.current < histRef.current.length - 1} baselineEtapas={baselineEtapas} feriadosCfg={feriadosCfg} onTaskSelect={id => { setDetailId(prev => prev === id ? null : id); setDetailTab('detalhes'); }} readOnly={readOnly} isAdmin={currentUser.isAdmin} customCols={customCols}
-                          baselines={baselines} reprogramacoes={reprogramacoes}
+                          baselines={baselines}
                           blVisivelId={blVisivelId} onSelectBaseline={setBlVisivelId}
                           onCriarBaseline={() => setShowCriar(true)} onGerenciarBaselines={() => setShowGerenciar(true)}
-                          onSalvarRep={() => setShowCriarRep(true)} onGerenciarReps={() => setShowGerenciarRep(true)}
                           onFeriados={() => setShowFeriados(true)} onOutlineLevel={applyOutlineLevel}
                           onProjectInfo={() => setShowProjInfo(true)}
                           onDataInicioProjeto={() => setShowDataInicio(true)}
@@ -4233,9 +4054,6 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
                   baselines={baselines}
                   blVisivelId={blVisivelId}
                   onSelectBaseline={setBlVisivelId}
-                  reprogramacoes={reprogramacoes}
-                  repVisivelId={repVisivelId}
-                  onSelectReprogramacao={setRepVisivelId}
                   selMonKey={selMonKey}
                   setSelMonKey={setSelMonKey}
                   valorVinculadoMap={valorVinculadoMapFull}
@@ -4272,11 +4090,8 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
                   readOnly={readOnly}
                   isAdmin={currentUser.isAdmin}
                   baselines={baselines}
-                  reprogramacoes={reprogramacoes}
                   onCriarBaseline={() => setShowCriar(true)}
                   onGerenciarBaselines={() => setShowGerenciar(true)}
-                  onSalvarRep={() => setShowCriarRep(true)}
-                  onGerenciarReps={() => setShowGerenciarRep(true)}
                   onFeriados={() => setShowFeriados(true)}
                   onOutlineLevel={applyOutlineLevel}
                   onProjectInfo={() => setShowProjInfo(true)}
@@ -4312,7 +4127,6 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
                   valorVinculadoMap={valorVinculadoMapFull} obraId={obraSel} readOnly={readOnly}
                   currentUser={currentUser}
                   onEnviarAvanco={aplicarMedicaoNoAvanco} wbsMap={wbsMap} rowNumberMap={rowNumberMap}
-                  reprogramacoes={reprogramacoes}
                   obraNome={obra?.nome || 'Projeto'}
                   hideChrome={hideChrome}
                   pavimentosOrdem={pavimentosObra}
@@ -4351,27 +4165,6 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
         />
       )}
 
-      {showCriarRep && (
-        <CriarReprogramacaoModal
-          totalEtapas={etapas.length}
-          nomesUsados={nomesUsados}
-          months={months}
-          reprogramacoes={reprogramacoes}
-          obraId={obraSel}
-          onClose={() => setShowCriarRep(false)}
-          onCreate={criarReprogramacao}
-        />
-      )}
-
-      {showGerenciarRep && (
-        <GerenciarReprogramacoesModal
-          reprogramacoes={reprogramacoes}
-          repVisivelId={repVisivelId}
-          onSelect={setRepVisivelId}
-          onExcluir={excluirReprogramacao}
-          onClose={() => setShowGerenciarRep(false)}
-        />
-      )}
       {showFeriados && (
         <FeriadosModal cfg={feriadosCfg} onChange={saveFeriados} onClose={() => setShowFeriados(false)} />
       )}
@@ -4415,3 +4208,4 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
 
 export { CronogramaFull, GanttInterativo };
 export { GanttInterativo as GanttElegante };
+

@@ -1,10 +1,9 @@
-import React from 'react';
+﻿import React from 'react';
 import { Icon } from '../../../../components/Icons';
 import { SCurveChart } from '../../../cronograma/SCurveChart';
 import { SCurveChart2 } from '../../../cronograma/SCurveChart2';
 import { computeCustoOrcadoMap } from '../../../cronograma/ganttUtils';
 import { fmtBRL } from '../../../cronograma/scheduleEngine';
-import { defaultRepId } from '../../../cronograma/curvaFisica';
 import { larguraDoRotulo } from './linhaDoTempoPure';
 import {
   montarCurva, propsDosGraficos, linhasDoResumo, producaoDoMes, resumoDaComparacao, tomDoValor, mesVizinho, linhasDaDistribuicao,
@@ -13,7 +12,7 @@ import {
 import { MatrizMobile } from './MatrizMobile';
 import { FolhaMeses } from './FolhaMeses';
 
-const OPCOES_INICIAIS = { bl: true, rep: true, real: true, barras: true, linhas: true };
+const OPCOES_INICIAIS = { bl: true, real: true, barras: true, linhas: true };
 const L_MES = 64;
 
 // Curva Física na casca mobile: comparar com linha de base e reprogramação, a Curva S (os mesmos gráficos do desktop,
@@ -22,13 +21,12 @@ const L_MES = 64;
 // leitura. Exportar (Excel e PDF) continua no desktop.
 const CurvaFisicaMobile = ({
   etapas, months, monthlyDist, valorVinculadoMap = {}, baselines = [], blVisivelId, onSelectBaseline,
-  reprogramacoes = [], repVisivelId, onSelectReprogramacao, selMonKey, setSelMonKey,
+  selMonKey, setSelMonKey,
 }) => {
   const [curvaSel, setCurvaSel] = React.useState('c1');
   const [opcoes, setOpcoes] = React.useState({ c1: { ...OPCOES_INICIAIS }, c2: { ...OPCOES_INICIAIS } });
   const [abertaId, setAbertaId] = React.useState(null);
   const [comparando, setComparando] = React.useState(false);
-  const repTocada = React.useRef(false);
   const graficoRef = React.useRef(null);
   const [larguraTela, setLarguraTela] = React.useState(() => (typeof window !== 'undefined' ? window.innerWidth : 375));
   React.useEffect(() => {
@@ -38,19 +36,10 @@ const CurvaFisicaMobile = ({
   }, []);
 
   const c = React.useMemo(
-    () => montarCurva({ months, monthlyDist, valorVinculadoMap, baselines, blVisivelId, reprogramacoes, repVisivelId, selMonKey }),
-    [months, monthlyDist, valorVinculadoMap, baselines, blVisivelId, reprogramacoes, repVisivelId, selMonKey],
+    () => montarCurva({ months, monthlyDist, valorVinculadoMap, baselines, blVisivelId, selMonKey }),
+    [months, monthlyDist, valorVinculadoMap, baselines, blVisivelId, selMonKey],
   );
   const custoOrcadoMap = React.useMemo(() => computeCustoOrcadoMap(etapas, valorVinculadoMap), [etapas, valorVinculadoMap]);
-
-  // Como no desktop: sem reprogramação escolhida (e sem o usuário ter mexido no seletor), usa a mais recente salva antes
-  // do mês de referência.
-  React.useEffect(() => {
-    if (!reprogramacoes.length) return;
-    if (repVisivelId || repTocada.current) return;
-    const alvo = defaultRepId(reprogramacoes, selMonKey);
-    if (alvo !== repVisivelId) onSelectReprogramacao?.(alvo);
-  }, [selMonKey, reprogramacoes, repVisivelId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // O gráfico abre no mês de hoje (ou no de referência, se hoje está fora da obra). O SVG ajusta a largura um instante
   // depois de montar, por isso a rolagem espera um pouco.
@@ -162,13 +151,6 @@ const CurvaFisicaMobile = ({
               </select>
             </label>
             <label>
-              <span>Reprogramação</span>
-              <select className="input" value={repVisivelId || ''} onChange={(e) => { repTocada.current = true; onSelectReprogramacao?.(e.target.value || null); }}>
-                <option value="">Sem reprogramação</option>
-                {reprogramacoes.map(r => <option key={r.id} value={r.id}>{r.nome}</option>)}
-              </select>
-            </label>
-            <label>
               <span>Mês de referência</span>
               <select className="input" value={mesRef?.key || ''} onChange={(e) => setSelMonKey(e.target.value)}>
                 {months.map(m => <option key={m.key} value={m.key}>{m.label}</option>)}
@@ -188,7 +170,6 @@ const CurvaFisicaMobile = ({
         </div>
         <div className="mfs-curva-series">
           {serie('real', 'Real', true, 'real')}
-          {serie('rep', 'Reprogramado', c.temRep, 'rep')}
           {serie('bl', 'Linha de Base', c.temLB, 'bl')}
           {serie('barras', 'Barras', true, 'neutra')}
           {serie('linhas', 'Linhas', true, 'neutra')}
@@ -272,3 +253,4 @@ const CurvaFisicaMobile = ({
 };
 
 export { CurvaFisicaMobile };
+

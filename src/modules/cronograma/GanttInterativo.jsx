@@ -26,9 +26,8 @@ import { GM_START_YEAR, GM_START_MONTH, GM_TOTAL, GM_DAY_W, GM_BAR_H, GM_ROW_H,
 import { classificarConflitos } from './conflitosOkPure';
 import { usePosicaoDaTela } from './usePosicaoDaTela';
 
-// Dropdown de linha de base com lista rolável (altura máxima + barra de rolagem),
-// para não crescer demais quando há muitas reprogramações salvas.
-function BaselineSelect({ value, baselines, reprogramacoes, onChange }) {
+// Dropdown de linha de base com lista rolável (altura máxima + barra de rolagem).
+function BaselineSelect({ value, baselines, onChange }) {
   const [open, setOpen] = React.useState(false);
   const ref = React.useRef(null);
   React.useEffect(() => {
@@ -41,7 +40,7 @@ function BaselineSelect({ value, baselines, reprogramacoes, onChange }) {
   const val = value || '';
   const current = !val
     ? 'Sem linha de base'
-    : (baselines.find(b => b.id === val)?.nome || reprogramacoes.find(r => r.id === val)?.nome || 'Sem linha de base');
+    : (baselines.find(b => b.id === val)?.nome || 'Sem linha de base');
   const pick = id => { onChange?.(id); setOpen(false); };
 
   const optStyle = active => ({
@@ -55,7 +54,7 @@ function BaselineSelect({ value, baselines, reprogramacoes, onChange }) {
   return (
     <div ref={ref} style={{ position: 'relative', minWidth: 150 }}>
       <button type="button" onClick={() => setOpen(v => !v)}
-        title="Linha de base comparada no Gantt (linha de base ou reprogramação salva)"
+        title="Linha de base comparada no Gantt"
         style={{ height: 28, width: '100%', fontSize: 12, border: '1px solid var(--border)', borderRadius: 6, background: 'var(--surface)', color: 'var(--text)', padding: '0 6px', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{current}</span>
         <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="6 9 12 15 18 9" /></svg>
@@ -65,8 +64,6 @@ function BaselineSelect({ value, baselines, reprogramacoes, onChange }) {
           <button type="button" style={optStyle(!val)} onClick={() => pick(null)}>Sem linha de base</button>
           {baselines.length > 0 && <div style={grpStyle}>Linhas de base</div>}
           {baselines.map(b => <button key={b.id} type="button" style={optStyle(val === b.id)} onClick={() => pick(b.id)}>{b.nome}</button>)}
-          {reprogramacoes.length > 0 && <div style={grpStyle}>Reprogramações</div>}
-          {reprogramacoes.map(r => <button key={r.id} type="button" style={optStyle(val === r.id)} onClick={() => pick(r.id)}>{r.nome}</button>)}
         </div>
       )}
     </div>
@@ -74,7 +71,7 @@ function BaselineSelect({ value, baselines, reprogramacoes, onChange }) {
 }
 
 export const GanttInterativo = ({ etapas, rowNumberMap = {}, onCommit, undo, redo, canUndo = true, canRedo = true, baselineEtapas, obraId, feriadosCfg = { dias: [], sabadoUtil: false }, onTaskSelect, readOnly = false, onConflitoOk, onConflitoOkDesfazer, isAdmin = false, customCols = [],
-  baselines = [], reprogramacoes = [], blVisivelId = null, onSelectBaseline, onCriarBaseline, onGerenciarBaselines, onSalvarRep, onGerenciarReps, onFeriados, onOutlineLevel, onProjectInfo, onDataInicioProjeto,
+  baselines = [], blVisivelId = null, onSelectBaseline, onCriarBaseline, onGerenciarBaselines, onFeriados, onOutlineLevel, onProjectInfo, onDataInicioProjeto,
   obraNome = 'Projeto', showProjSummary = false, showSummaryTasks = true, onToggleProjSummary, onToggleSummaryTasks,
   pavimentosSalvos = [], onPavimentosCriados, onPavimentoExcluir,
   filtroResp = '', filtroPreset = '', filtroPresetRange = { de: '', ate: '' }, filtroTaskIds = [],
@@ -1153,12 +1150,12 @@ export const GanttInterativo = ({ etapas, rowNumberMap = {}, onCommit, undo, red
                   <div style={caption}>Realce</div>
                 </div>
 
-                {/* Linha de base — escolha da versão visível (baselines e reprogramações) */}
-                {(baselines.length > 0 || reprogramacoes.length > 0) && (
+                {/* Linha de base — escolha da versão visível */}
+                {baselines.length > 0 && (
                   <div style={groupBox}>
                     <div style={{ ...groupContent, justifyContent: 'center' }}>
                       <div style={rowStyle}>
-                        <BaselineSelect value={blVisivelId} baselines={baselines} reprogramacoes={reprogramacoes} onChange={id => onSelectBaseline?.(id)} />
+                        <BaselineSelect value={blVisivelId} baselines={baselines} onChange={id => onSelectBaseline?.(id)} />
                       </div>
                     </div>
                     <div style={caption}>Linha de base</div>
@@ -1257,23 +1254,6 @@ export const GanttInterativo = ({ etapas, rowNumberMap = {}, onCommit, undo, red
                       </div>
                     </div>
                     <div style={caption}>Linha de base</div>
-                  </div>
-                )}
-                {!readOnly && (
-                  <div style={groupBox}>
-                    <div style={groupContent}>
-                      <div style={rowStyle}>
-                        <button style={cmdBtn} onClick={onSalvarRep} title="Salvar o estado atual como reprogramação">
-                          <Icon name="clock" size={13} /> Salvar reprogramação
-                        </button>
-                      </div>
-                      <div style={rowStyle}>
-                        <button style={{ ...cmdBtn, opacity: reprogramacoes.length ? 1 : 0.5 }} disabled={!reprogramacoes.length} onClick={onGerenciarReps} title="Gerenciar reprogramações">
-                          <Icon name="layers" size={13} /> Gerenciar
-                        </button>
-                      </div>
-                    </div>
-                    <div style={caption}>Reprogramação</div>
                   </div>
                 )}
                 <div style={groupBox}>

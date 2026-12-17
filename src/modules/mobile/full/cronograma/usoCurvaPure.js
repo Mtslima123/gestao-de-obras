@@ -116,26 +116,23 @@ export const resumoDaTarefaNoUso = (e) => ({
 });
 
 // ---- Curva Física ----
-// Tudo o que a tela da Curva precisa, calculado como no desktop: plano ao vivo agregado, linha de base e
-// reprogramação escolhidas (retratos congelados), as séries e os índices do mês de referência e de hoje.
+// Tudo o que a tela da Curva precisa, calculado como no desktop: plano ao vivo agregado, linha de base
+// escolhida (retrato congelado), as séries e os índices do mês de referência e de hoje.
 export const montarCurva = ({
   months = [], monthlyDist = {}, valorVinculadoMap = {}, baselines = [], blVisivelId = null,
-  reprogramacoes = [], repVisivelId = null, selMonKey = '', hojeKey = mesAtualKey(),
+  selMonKey = '', hojeKey = mesAtualKey(),
 }) => {
   const planned = agregarDist(monthlyDist);
   const total = months.reduce((s, m) => s + (planned[m.key] || 0), 0);
   const temDados = months.length > 0 && Object.values(planned).some(v => v > 0);
   const lb = blVisivelId ? (baselines.find(b => b.id === blVisivelId) || null) : null;
-  const rep = repVisivelId ? (reprogramacoes.find(r => r.id === repVisivelId) || null) : null;
   const baselineDist = lb?.etapas ? distDeRetrato(lb.etapas, valorVinculadoMap) : null;
-  const temRep = !!rep?.etapas;
-  const repDist = temRep ? distDeRetrato(rep.etapas, valorVinculadoMap) : null;
-  const series = computeCurvaSeries({ months, planned, baselineDist, repDist });
+  const series = computeCurvaSeries({ months, planned, baselineDist });
   const indice = months.findIndex(m => m.key === selMonKey);
   return {
     months, planned, total, temDados,
-    temLB: baselineDist != null, temRep,
-    lbNome: lb?.nome || 'Linha de Base', repNome: rep?.nome || null,
+    temLB: baselineDist != null,
+    lbNome: lb?.nome || 'Linha de Base',
     series,
     selIdx: indice >= 0 ? indice : months.length - 1,
     todayIdx: months.findIndex(m => m.key === hojeKey),
@@ -144,12 +141,12 @@ export const montarCurva = ({
 
 // Props dos dois gráficos do desktop (SCurveChart e SCurveChart2), com o mesmo mapeamento da aba do desktop.
 export const propsDosGraficos = (c, { show, showBarras, showLinhas }) => {
-  const { blM, blA, repA, rrA, repM, rrM } = c.series;
+  const { blM, blA, rrA, rrM } = c.series;
   const baseline = c.temLB ? blA : null;
   return {
     curva1: {
-      months: c.months, reprogramado: c.temRep ? repA : [], real: rrA, baseline, monthlyPct: repM, previstoM: blM,
-      replanM: c.temRep ? repM : [], execM: rrM, showBarras, showLines: showLinhas, todayIdx: c.todayIdx, show,
+      months: c.months, real: rrA, baseline, previstoM: blM,
+      execM: rrM, showBarras, showLines: showLinhas, todayIdx: c.todayIdx, show,
     },
     curva2: {
       months: c.months, selIdx: c.selIdx, previstoM: blM, execM: rrM, replanM: rrM, baselineA: baseline,
@@ -158,21 +155,18 @@ export const propsDosGraficos = (c, { show, showBarras, showLinhas }) => {
   };
 };
 
-// Linhas do Resumo Mensal (Linha de Base, Reprogramação, Real e Diferenças; mensal e acumulado). A Linha de Base só
+// Linhas do Resumo Mensal (Linha de Base, Real e Diferença; mensal e acumulado). A Linha de Base só
 // entra quando há uma escolhida. `tom`: cor do número; 'desvio' pinta de verde ou vermelho pelo sinal.
 export const linhasDoResumo = (c) => {
-  const { blM, blA, repM, repA, rrM, rrA, difBL, difRep } = c.series;
+  const { blM, blA, rrM, rrA, difBL } = c.series;
   const linhas = [];
   if (c.temLB) {
     linhas.push({ id: 'lb-m', rotulo: 'LB · Mensal', faixa: 'lb', valores: blM, formato: 'pct', tom: 'marca' });
     linhas.push({ id: 'lb-a', rotulo: 'LB · Acum.', faixa: 'lb', valores: blA, formato: 'pct', tom: 'marca', acumulado: true });
   }
-  linhas.push({ id: 'rep-m', rotulo: 'Rep. · Mensal', faixa: 'rep', valores: repM, formato: 'pct', tom: 'texto' });
-  linhas.push({ id: 'rep-a', rotulo: 'Rep. · Acum.', faixa: 'rep', valores: repA, formato: 'pct', tom: 'texto', acumulado: true });
   linhas.push({ id: 'rr-m', rotulo: 'Real · Mensal', faixa: 'real', valores: rrM, formato: 'pct', tom: 'positivo' });
   linhas.push({ id: 'rr-a', rotulo: 'Real · Acum.', faixa: 'real', valores: rrA, formato: 'pct', tom: 'positivo', acumulado: true });
   if (c.temLB) linhas.push({ id: 'dif-lb', rotulo: 'Dif. vs LB', faixa: 'dif', valores: difBL, formato: 'dif', tom: 'desvio' });
-  linhas.push({ id: 'dif-rep', rotulo: 'Dif. vs Rep.', faixa: 'dif', valores: difRep, formato: 'dif', tom: 'desvio' });
   return linhas;
 };
 
@@ -185,23 +179,21 @@ export const tituloComNome = (prefixo, nome) => {
 
 // Resumo de uma linha do que está sendo comparado (o cartão "Comparar com" fica fechado até tocar).
 export const resumoDaComparacao = (c, mesRotulo = '') =>
-  `Base: ${c.temLB ? c.lbNome : 'nenhuma'} · Reprogramação: ${c.temRep ? c.repNome : 'nenhuma'}${mesRotulo ? ` · Mês: ${mesRotulo}` : ''}`;
+  `Base: ${c.temLB ? c.lbNome : 'nenhuma'}${mesRotulo ? ` · Mês: ${mesRotulo}` : ''}`;
 
 // Cartão "Produção do mês": os valores do mês de referência, agrupados como as faixas do Resumo.
 export const producaoDoMes = (c, idx = c.selIdx) => {
-  const { blM, blA, repM, repA, rrM, rrA, difBL, difRep } = c.series;
+  const { blM, blA, rrM, rrA, difBL } = c.series;
   const v = (arr) => (idx >= 0 ? arr[idx] : null);
   const grupos = [];
   if (c.temLB) grupos.push({ id: 'lb', faixa: 'lb', titulo: tituloComNome('Linha de Base', c.lbNome), linhas: [
     { rotulo: 'No mês', valor: textoPct(v(blM)) }, { rotulo: 'Acumulado', valor: textoPct(v(blA)) }] });
-  grupos.push({ id: 'rep', faixa: 'rep', titulo: c.temRep ? tituloComNome('Reprogramação', c.repNome) : 'Reprogramação (plano atual)', linhas: [
-    { rotulo: 'No mês', valor: textoPct(v(repM)) }, { rotulo: 'Acumulado', valor: textoPct(v(repA)) }] });
-  grupos.push({ id: 'real', faixa: 'real', titulo: 'Real + Reprogramado', linhas: [
+  grupos.push({ id: 'real', faixa: 'real', titulo: 'Real', linhas: [
     { rotulo: 'No mês', valor: textoPct(v(rrM)) }, { rotulo: 'Acumulado', valor: textoPct(v(rrA)) }] });
-  const difs = [];
-  if (c.temLB) difs.push({ rotulo: 'vs Linha de Base (acum.)', valor: textoDif(v(difBL)), sinal: Math.sign(v(difBL) || 0) });
-  difs.push({ rotulo: 'vs Reprogramado (acum.)', valor: textoDif(v(difRep)), sinal: Math.sign(v(difRep) || 0) });
-  grupos.push({ id: 'dif', faixa: 'dif', titulo: 'Diferenças', linhas: difs });
+  if (c.temLB) {
+    const difs = [{ rotulo: 'vs Linha de Base (acum.)', valor: textoDif(v(difBL)), sinal: Math.sign(v(difBL) || 0) }];
+    grupos.push({ id: 'dif', faixa: 'dif', titulo: 'Diferenças', linhas: difs });
+  }
   return grupos;
 };
 

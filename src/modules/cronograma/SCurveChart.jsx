@@ -1,11 +1,11 @@
 import React from 'react';
 
-// Curva S (SVG): linhas acumuladas (Linha de Base cinza tracejado, Reprogramado azul,
-// Real verde com pontos) + barras mensais opcionais agrupadas (Previsto/Replanejado/
-// Executado) com eixo secundário, e o marcador "hoje". Cores da marca (navy).
-export const SCurveChart = ({ months = [], reprogramado = [], real = [], baseline = null, monthlyPct = [], todayIdx = -1,
-  show = { bl: true, rep: true, real: true }, height = 300,
-  previstoM = [], replanM = [], execM = [], showBarras = false, showLines = true, repDashed = false }) => {
+// Curva S (SVG): linhas acumuladas (Linha de Base cinza tracejado, Real verde com pontos)
+// + barras mensais opcionais agrupadas (Previsto/Executado) com eixo secundário, e o
+// marcador "hoje". Cores da marca (navy).
+export const SCurveChart = ({ months = [], real = [], baseline = null, monthlyPct = [], todayIdx = -1,
+  show = { bl: true, real: true }, height = 300,
+  previstoM = [], execM = [], showBarras = false, showLines = true }) => {
   const [hover, setHover] = React.useState(null); // { cx, cy, text, color, kind } | { cx, lines, kind: 'mes' }
   const N = months.length || 1;
   // Largura real do card (px). Antes o viewBox era fixo em 1000 e, com altura fixa, o
@@ -32,7 +32,6 @@ export const SCurveChart = ({ months = [], reprogramado = [], real = [], baselin
   // têm valores — assim as colunas se ajeitam sem deixar vão de uma série vazia/oculta.
   const hasVals = (arr) => (arr || []).some(v => v != null && v > 0.3);
   if (showBarras && show.bl && baseline && hasVals(previstoM)) barSeries.push({ data: previstoM, color: '#cbd5e1', label: '#64748b', name: 'Previsto' });
-  if (showBarras && show.rep && hasVals(replanM))              barSeries.push({ data: replanM,  color: '#9bb8e0', label: 'var(--brand)', name: 'Replanejado' });
   if (showBarras && show.real && hasVals(execM))               barSeries.push({ data: execM,    color: '#74c99a', label: '#15803d', name: 'Real' });
   const nb = barSeries.length;
   // Piso de largura por mês: com barras, cada barra precisa de ~11px pro % girado (fonte
@@ -46,7 +45,6 @@ export const SCurveChart = ({ months = [], reprogramado = [], real = [], baselin
   const yS = (pct) => pT + (1 - pct / 100) * chartH;
   const ptsOf = (arr) => arr.map((v, i) => v != null ? `${xC(i).toFixed(1)},${yS(v).toFixed(1)}` : null).filter(Boolean).join(' ');
   const baselinePts = (showLines && show.bl && baseline) ? ptsOf(baseline) : '';
-  const repPts  = (showLines && show.rep)  ? ptsOf(reprogramado) : '';
   const realPts = (showLines && show.real) ? ptsOf(real) : '';
   const niceCeil = (v) => {
     if (!(v > 0)) return 1;
@@ -115,17 +113,7 @@ export const SCurveChart = ({ months = [], reprogramado = [], real = [], baselin
             </g>
           ))}
       {showBarras && <text x={pL + chartW + 6} y={pT - 6} textAnchor="start" fontSize="9" fill="var(--text-muted)">% no mês</text>}
-      {/* Reprogramado — azul */}
-      {show.rep && <polyline points={repPts} fill="none" stroke="var(--brand)" strokeWidth="2.5" strokeLinejoin="round" strokeDasharray={repDashed ? '6,4' : undefined} pointerEvents="none" />}
-      {showLines && show.rep && reprogramado.map((v, i) => v == null ? null : (
-        <g key={'r' + i}>
-          <circle cx={xC(i)} cy={yS(v)} r="3.5" fill="#fff" stroke="var(--brand)" strokeWidth="2" />
-          <circle cx={xC(i)} cy={yS(v)} r="10" fill="transparent" style={{ cursor: 'pointer' }}
-            onMouseEnter={() => setHover({ cx: xC(i), cy: yS(v), text: (months[i]?.label ? months[i].label + ': ' : '') + fmtPct(v), color: 'var(--brand)', kind: 'dot' })}
-            onMouseLeave={() => setHover(null)} />
-        </g>
-      ))}
-      {/* Linha de Base — cinza tracejado (por cima da Reprogramado para não ficar escondida quando coincidem) */}
+      {/* Linha de Base — cinza tracejado */}
       {baselinePts && <polyline points={baselinePts} fill="none" stroke="#94a3b8" strokeWidth="2" strokeDasharray="5,4" strokeLinejoin="round" pointerEvents="none" />}
       {/* Real — verde */}
       {show.real && <polyline points={realPts} fill="none" stroke="#16a34a" strokeWidth="2.5" strokeLinejoin="round" pointerEvents="none" />}
