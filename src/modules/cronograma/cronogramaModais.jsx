@@ -1939,24 +1939,28 @@ export const ImportarEAPModal = ({ etapas, customCols, onCommit, onClose }) => {
 };
 
 // ─── Modal: Salvar Linha de Base ─────────────────────────────────────────────
-export const CriarLinhaModal = ({ baselines, totalEtapas, nomesUsados = [], onClose, onCreate, onUpdate }) => {
+export const CriarLinhaModal = ({ baselines, totalEtapas, nomesUsados = [], months = [], onClose, onCreate, onUpdate, onCreateManual }) => {
   const toast = useToast();
   const temExistentes = baselines.length > 0;
-  const [modo,     setModo]     = React.useState('nova');  // 'nova' | 'sobrescrever'
+  const [modo,     setModo]     = React.useState('nova');  // 'nova' | 'sobrescrever' | 'manual'
   const [nome,     setNome]     = React.useState(`Linha de Base ${baselines.length + 1}`);
   const [targetId, setTargetId] = React.useState(temExistentes ? baselines[0].id : '');
 
   const targetBL = baselines.find(b => b.id === targetId);
-  const labelBtn = modo === 'nova' ? 'Criar' : 'Sobrescrever';
-  const nomeDup  = modo === 'nova' && !!nome.trim() && nomesUsados.includes(nome.trim().toLowerCase());
-  const disabled = modo === 'nova' ? !nome.trim() : !targetId;
+  const labelBtn = modo === 'sobrescrever' ? 'Sobrescrever' : 'Criar';
+  const nomeDup  = (modo === 'nova' || modo === 'manual') && !!nome.trim() && nomesUsados.includes(nome.trim().toLowerCase());
+  const disabled = modo === 'sobrescrever' ? !targetId : !nome.trim() || nomeDup;
 
   const handleConfirm = () => {
-    if (modo === 'nova' && nome.trim()) {
-      if (nomeDup) { toast('Já existe uma linha de base ou reprogramação com esse nome.', { tone: 'danger' }); return; }
+    if (modo === 'sobrescrever' && targetId) { onUpdate(targetId, targetBL?.nome || nome.trim()); onClose(); }
+    else if (modo === 'manual' && nome.trim()) {
+      if (nomeDup) { toast('Já existe uma linha de base com esse nome.', { tone: 'danger' }); return; }
+      onCreateManual?.(nome.trim()); onClose();
+    }
+    else if (modo === 'nova' && nome.trim()) {
+      if (nomeDup) { toast('Já existe uma linha de base com esse nome.', { tone: 'danger' }); return; }
       onCreate(nome.trim()); onClose();
     }
-    else if (modo === 'sobrescrever' && targetId) { onUpdate(targetId, targetBL?.nome || nome.trim()); onClose(); }
   };
 
   const radioSt = { display: 'flex', alignItems: 'center', gap: 8, fontSize: 13,
@@ -1975,27 +1979,38 @@ export const CriarLinhaModal = ({ baselines, totalEtapas, nomesUsados = [], onCl
       }
     >
       <div className="stack" style={{ gap: 14 }}>
-        {/* Modo: nova ou sobrescrever */}
-        {temExistentes && (
-          <div>
-            <label style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-soft)', display: 'block', marginBottom: 8 }}>
-              Ação
-            </label>
-            <label style={{ ...radioSt, background: modo === 'nova' ? 'var(--brand-tint, #eef4fb)' : undefined }}>
-              <input type="radio" name="bl-modo" value="nova" checked={modo === 'nova'}
-                onChange={() => setModo('nova')} style={{ accentColor: 'var(--brand)' }} />
-              Criar nova linha de base
-            </label>
+        {/* Modo */}
+        <div>
+          <label style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-soft)', display: 'block', marginBottom: 8 }}>
+            Tipo
+          </label>
+          <label style={{ ...radioSt, background: modo === 'nova' ? 'var(--brand-tint, #eef4fb)' : undefined }}>
+            <input type="radio" name="bl-modo" value="nova" checked={modo === 'nova'}
+              onChange={() => setModo('nova')} style={{ accentColor: 'var(--brand)' }} />
+            <div>
+              <div style={{ fontWeight: 600 }}>Snapshot do cronograma</div>
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>Salva o estado atual das {totalEtapas} etapas</div>
+            </div>
+          </label>
+          <label style={{ ...radioSt, background: modo === 'manual' ? 'var(--brand-tint, #eef4fb)' : undefined }}>
+            <input type="radio" name="bl-modo" value="manual" checked={modo === 'manual'}
+              onChange={() => setModo('manual')} style={{ accentColor: 'var(--brand)' }} />
+            <div>
+              <div style={{ fontWeight: 600 }}>Entrada manual de % mensais</div>
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>Informe o % planejado mês a mês</div>
+            </div>
+          </label>
+          {temExistentes && (
             <label style={{ ...radioSt, background: modo === 'sobrescrever' ? 'var(--brand-tint, #eef4fb)' : undefined }}>
               <input type="radio" name="bl-modo" value="sobrescrever" checked={modo === 'sobrescrever'}
                 onChange={() => setModo('sobrescrever')} style={{ accentColor: 'var(--brand)' }} />
               Sobrescrever linha existente
             </label>
-          </div>
-        )}
+          )}
+        </div>
 
-        {/* Nova: campo de nome */}
-        {modo === 'nova' && (
+        {/* Nome (nova ou manual) */}
+        {(modo === 'nova' || modo === 'manual') && (
           <div>
             <label style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-soft)', display: 'block', marginBottom: 6 }}>
               Nome
@@ -2007,7 +2022,7 @@ export const CriarLinhaModal = ({ baselines, totalEtapas, nomesUsados = [], onCl
             />
             {nomeDup && (
               <p style={{ fontSize: 12, color: 'var(--danger, #dc2626)', margin: '6px 0 0' }}>
-                Já existe uma linha de base ou reprogramação com esse nome.
+                Já existe uma linha de base com esse nome.
               </p>
             )}
           </div>
@@ -2031,16 +2046,106 @@ export const CriarLinhaModal = ({ baselines, totalEtapas, nomesUsados = [], onCl
           </div>
         )}
 
-        <p style={{ fontSize: 12.5, color: 'var(--text-muted)', margin: 0 }}>
-          O estado atual do cronograma ({totalEtapas} etapas) será salvo na linha de base selecionada.
-        </p>
+        {modo === 'manual' && (
+          <p style={{ fontSize: 12.5, color: 'var(--text-muted)', margin: 0 }}>
+            Após criar, uma tabela abrirá para você lançar o % de cada mês.
+          </p>
+        )}
       </div>
     </Modal>
   );
 };
 
+// ─── Modal: Editar % mensais de uma Linha de Base ────────────────────────────
+export const EditarBaselineMensalModal = ({ baseline, months = [], onSave, onClose }) => {
+  const nomesAbrev = { '01': 'Jan', '02': 'Fev', '03': 'Mar', '04': 'Abr', '05': 'Mai', '06': 'Jun',
+    '07': 'Jul', '08': 'Ago', '09': 'Set', '10': 'Out', '11': 'Nov', '12': 'Dez' };
+  const fmtMes = (key) => { const [y, m] = key.split('-'); return `${nomesAbrev[m] || m}/${String(y).slice(2)}`; };
+
+  const [vals, setVals] = React.useState(() => {
+    const dist = baseline?.distManual || {};
+    return months.map(m => ({ key: m.key, raw: dist[m.key] != null ? String(dist[m.key]).replace('.', ',') : '' }));
+  });
+
+  const parsed = vals.map(v => { const n = parseFloat(String(v.raw).replace(',', '.')); return isNaN(n) ? 0 : n; });
+  const total  = parsed.reduce((s, n) => s + n, 0);
+  const ok     = Math.abs(total - 100) < 0.11;
+
+  const setVal = (i, raw) => setVals(prev => prev.map((v, j) => j === i ? { ...v, raw } : v));
+
+  // acumulado
+  let acum = 0;
+  const acums = parsed.map(n => { acum += n; return acum; });
+
+  const handleSave = () => {
+    const dist = {};
+    vals.forEach((v, i) => { const n = parsed[i]; if (n) dist[v.key] = n; });
+    onSave(dist);
+    onClose();
+  };
+
+  const thSt = { fontSize: 12, fontWeight: 600, color: 'var(--text-soft)', padding: '6px 10px', background: 'var(--surface-2, #f8fafc)', borderBottom: '1px solid var(--border)', textAlign: 'right' };
+  const tdSt = { padding: '3px 10px', borderBottom: '1px solid var(--border-light, #f1f5f9)', textAlign: 'right', fontSize: 13 };
+
+  return (
+    <Modal title={`% Mensais — ${baseline?.nome || 'Linha de Base'}`} size="md" draggable resizable overlay={false} onClose={onClose}
+      footer={
+        <>
+          <span style={{ fontSize: 12.5, color: ok ? 'var(--success, #16a34a)' : 'var(--danger, #dc2626)', fontWeight: 600, marginRight: 'auto' }}>
+            Total: {total.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%
+            {!ok && total > 0 && <span style={{ fontWeight: 400, marginLeft: 6 }}>(deve somar 100%)</span>}
+          </span>
+          <button className="btn btn-ghost" onClick={onClose}>Cancelar</button>
+          <button className="btn btn-primary" disabled={!ok} onClick={handleSave}>
+            <Icon name="check" size={14} />Salvar
+          </button>
+        </>
+      }
+    >
+      {months.length === 0
+        ? <p style={{ fontSize: 13.5, color: 'var(--text-muted)', padding: '24px 0', textAlign: 'center' }}>
+            Nenhum mês disponível. Verifique o cronograma da obra.
+          </p>
+        : (
+          <div style={{ maxHeight: 420, overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 8 }}>
+            <table className="tbl" style={{ width: '100%' }}>
+              <thead>
+                <tr>
+                  <th style={{ ...thSt, textAlign: 'left' }}>Mês</th>
+                  <th style={thSt}>% Mensal</th>
+                  <th style={thSt}>Acumulado</th>
+                </tr>
+              </thead>
+              <tbody>
+                {vals.map((v, i) => (
+                  <tr key={v.key}>
+                    <td style={{ ...tdSt, textAlign: 'left', fontWeight: 500 }}>{fmtMes(v.key)}</td>
+                    <td style={{ ...tdSt, padding: '2px 8px' }}>
+                      <input
+                        value={v.raw}
+                        onChange={e => setVal(i, e.target.value)}
+                        onFocus={e => e.target.select()}
+                        style={{ width: 80, textAlign: 'right', padding: '3px 6px', fontSize: 13,
+                          border: '1px solid var(--border)', borderRadius: 4, background: 'var(--surface)' }}
+                        inputMode="decimal"
+                      />
+                    </td>
+                    <td style={{ ...tdSt, color: 'var(--text-muted)', fontVariantNumeric: 'tabular-nums' }}>
+                      {acums[i] > 0 ? acums[i].toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + '%' : '—'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )
+      }
+    </Modal>
+  );
+};
+
 // ─── Modal: Gerenciar Linhas de Base ─────────────────────────────────────────
-export const GerenciarLinhasModal = ({ baselines, blVisivelId, onSelect, onDuplicar, onExcluir, onClose }) => {
+export const GerenciarLinhasModal = ({ baselines, blVisivelId, onSelect, onDuplicar, onExcluir, onClose, months = [], onEditarManual }) => {
   const [confirmId, setConfirmId] = React.useState(null); // id aguardando 2ª confirmação
 
   return (
@@ -2059,53 +2164,64 @@ export const GerenciarLinhasModal = ({ baselines, blVisivelId, onSelect, onDupli
                 <th>Nome</th>
                 <th>Criada em</th>
                 <th className="right">Etapas</th>
+                <th style={{ textAlign: 'center' }}>% Manual</th>
                 <th style={{ textAlign: 'center' }}>Visível</th>
                 <th></th>
               </tr>
             </thead>
             <tbody>
-              {baselines.map(b => (
-                <tr key={b.id}>
-                  <td className="strong">{b.nome}</td>
-                  <td className="mono text-muted">{isoToBR(b.criadaEm)}</td>
-                  <td className="right num">{b.etapas.length}</td>
-                  <td style={{ textAlign: 'center' }}>
-                    <input type="radio" name="bl-visivel"
-                      checked={blVisivelId === b.id}
-                      onChange={() => onSelect(blVisivelId === b.id ? null : b.id)}
-                      style={{ cursor: 'pointer' }}
-                    />
-                  </td>
-                  <td>
-                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                      <button className="btn btn-sm btn-ghost" onClick={() => { onDuplicar(b.id); setConfirmId(null); }}>Duplicar</button>
+              {baselines.map(b => {
+                const temManual = b.distManual && Object.keys(b.distManual).length > 0;
+                return (
+                  <tr key={b.id}>
+                    <td className="strong">{b.nome}</td>
+                    <td className="mono text-muted">{isoToBR(b.criadaEm)}</td>
+                    <td className="right num">{b.etapas?.length ?? 0}</td>
+                    <td style={{ textAlign: 'center' }}>
+                      <button className="btn btn-sm btn-ghost" title="Editar % mensais manualmente"
+                        style={{ color: temManual ? 'var(--brand)' : undefined, fontWeight: temManual ? 700 : undefined }}
+                        onClick={() => onEditarManual?.(b.id)}>
+                        {temManual ? '✓ % editado' : 'Editar %'}
+                      </button>
+                    </td>
+                    <td style={{ textAlign: 'center' }}>
+                      <input type="radio" name="bl-visivel"
+                        checked={blVisivelId === b.id}
+                        onChange={() => onSelect(blVisivelId === b.id ? null : b.id)}
+                        style={{ cursor: 'pointer' }}
+                      />
+                    </td>
+                    <td>
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                        <button className="btn btn-sm btn-ghost" onClick={() => { onDuplicar(b.id); setConfirmId(null); }}>Duplicar</button>
 
-                      {confirmId === b.id ? (
-                        /* — 2ª confirmação — */
-                        <>
-                          <span style={{ fontSize: 12, color: 'var(--danger)', fontWeight: 600, whiteSpace: 'nowrap' }}>
-                            Excluir definitivamente?
-                          </span>
-                          <button className="btn btn-sm"
-                            style={{ background: 'var(--danger)', color: 'white', fontWeight: 700 }}
-                            onClick={() => { onExcluir(b.id); setConfirmId(null); }}>
-                            Sim, excluir
+                        {confirmId === b.id ? (
+                          /* — 2ª confirmação — */
+                          <>
+                            <span style={{ fontSize: 12, color: 'var(--danger)', fontWeight: 600, whiteSpace: 'nowrap' }}>
+                              Excluir definitivamente?
+                            </span>
+                            <button className="btn btn-sm"
+                              style={{ background: 'var(--danger)', color: 'white', fontWeight: 700 }}
+                              onClick={() => { onExcluir(b.id); setConfirmId(null); }}>
+                              Sim, excluir
+                            </button>
+                            <button className="btn btn-sm btn-ghost" onClick={() => setConfirmId(null)}>
+                              Cancelar
+                            </button>
+                          </>
+                        ) : (
+                          /* — 1ª confirmação — */
+                          <button className="btn btn-sm" style={{ color: 'var(--danger)' }}
+                            onClick={() => setConfirmId(b.id)}>
+                            Excluir
                           </button>
-                          <button className="btn btn-sm btn-ghost" onClick={() => setConfirmId(null)}>
-                            Cancelar
-                          </button>
-                        </>
-                      ) : (
-                        /* — 1ª confirmação — */
-                        <button className="btn btn-sm" style={{ color: 'var(--danger)' }}
-                          onClick={() => setConfirmId(b.id)}>
-                          Excluir
-                        </button>
-                      )}
-                    </div>
-                  </td>
-                </tr>
-              ))}
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
           </div>
