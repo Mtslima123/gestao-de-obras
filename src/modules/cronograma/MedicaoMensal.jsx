@@ -3,7 +3,7 @@ import { Icon } from '../../components/Icons';
 import { Modal, useToast } from '../../components/Modals';
 import { formatBRL, formatNum } from '../../utils/formatters';
 import { offsetToDate, dateToExcelSerial } from './cronogramaDateUtils';
-import { mesAtualOuUltimo, mesesComReprogramacao } from './scheduleEngine';
+import { mesAtualOuUltimo } from './scheduleEngine';
 import { medicaoMensalService } from './medicaoMensal.service';
 import { useIsMobile } from '../../utils/useIsMobile';
 import { isNetworkError, connectivity, useRetryOnReconnect, useSemRede } from '../../utils/connectivity';
@@ -722,7 +722,7 @@ function ModalIncluirTarefa({ candidatas, etapas, onClose, onConfirmar, mobileVi
 export default function MedicaoMensal({
   etapas, months, monthlyDist, monthlyTotals, valorVinculadoMap = {}, wbsMap, rowNumberMap = {},
   obraId, readOnly, currentUser, onEnviarAvanco,
-  reprogramacoes = [], obraNome = 'Projeto', hideChrome = false, pavimentosOrdem = [], onSalvarOrdemPavimentos,
+  obraNome = 'Projeto', hideChrome = false, pavimentosOrdem = [], onSalvarOrdemPavimentos,
   // salvoEm do cronograma guardado no aparelho (sem internet, ver Cronograma.jsx), ou null.
   dadosDoAparelho = null, onTentarConexao,
   // Objeto mutável guardado no CronogramaFull (que não desmonta ao trocar de aba): a tela deixa nele o que a
@@ -1276,12 +1276,6 @@ export default function MedicaoMensal({
   // Antes bastava o mês anterior estar 'fechada'; agora precisa estar 'aprovada' — fechar
   // já não é mais suficiente pra liberar o mês seguinte, só aprovar (ver aprovarMedicao).
   const anteriorNaoAprovada = !!mesAnterior && statusAnterior !== 'aprovada';
-  // Cada mês só abre depois que o anterior já tem uma Reprogramação salva (o retrato do
-  // cronograma antes de reprogramar pra frente) — sem isso, o previsto congelado na
-  // abertura deste mês partiria de um cronograma que ainda não foi "fechado" pra trás.
-  // Primeiro mês do cronograma (sem mesAnterior) não exige nada.
-  const mesesComRep = React.useMemo(() => mesesComReprogramacao(reprogramacoes), [reprogramacoes]);
-  const anteriorSemReprogramacao = !!mesAnterior && !mesesComRep.has(mesAnterior.key);
   // 'aprovada' conta junto de 'fechada' aqui pelo mesmo motivo de `fechadas` acima: é um
   // estado "mais fechado" ainda, então também tem que bloquear reabrir um mês anterior.
   const proximaFechadaPosterior = mesIdxAtual >= 0
@@ -1707,7 +1701,7 @@ export default function MedicaoMensal({
   // do primeiro salvamento, e um mês sem registro já vinha editável.
   const abrirMedicao = async () => {
     if (somenteConsulta) { avisarSemInternet(); return; }
-    if (readOnly || registro || foraDoPeriodo || anteriorNaoAprovada || anteriorSemReprogramacao) return;
+    if (readOnly || registro || foraDoPeriodo || anteriorNaoAprovada) return;
     const { ok, pendentes } = validarAbertura(etapas, mesRefKey, wbsMap);
     if (!ok) { setPendenciasAbertura({ mesKey: mesRefKey, pendentes }); return; }
     setSalvando(true);
@@ -2790,11 +2784,6 @@ export default function MedicaoMensal({
                               ? `Aprove primeiro a medição de ${mesLabel(mesAnterior.key)} para poder abrir esta.`
                               : `Feche e aprove primeiro a medição de ${mesLabel(mesAnterior.key)} para poder abrir esta.`}
                           </div>
-                        ) : anteriorSemReprogramacao ? (
-                          <div style={{ fontSize: 12.5, color: 'var(--danger)' }}>
-                            Salve a reprogramação de {mesLabel(mesAnterior.key)} (Cadastro → Salvar
-                            reprogramação) antes de abrir esta medição.
-                          </div>
                         ) : (
                           <button type="button" className="btn btn-dark" onClick={abrirMedicao} disabled={salvando}>
                             <Icon name="plus" size={15} />{salvando ? 'Abrindo…' : 'Abrir medição'}
@@ -3177,8 +3166,6 @@ export default function MedicaoMensal({
                         ? `Aprove primeiro a medição de ${mesLabel(mesAnterior.key)} para poder abrir esta.`
                         : `Feche e aprove primeiro a medição de ${mesLabel(mesAnterior.key)} para poder abrir esta.`}
                     </div>
-                  ) : anteriorSemReprogramacao ? (
-                    <div className="mm-mobile-empty-note danger">Salve a reprogramação de {mesLabel(mesAnterior.key)} antes de abrir esta medição.</div>
                   ) : (
                     <button type="button" className="btn btn-dark" onClick={abrirMedicao} disabled={salvando}>
                       <Icon name="plus" size={15} />{salvando ? 'Abrindo…' : 'Abrir medição'}

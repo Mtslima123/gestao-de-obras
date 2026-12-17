@@ -3,17 +3,16 @@ import { SCurveChart } from '../cronograma/SCurveChart';
 import { SCurveChart2 } from '../cronograma/SCurveChart2';
 import { getMonthRange, computeMonthlyDist } from '../cronograma/scheduleEngine';
 import {
-  agregarDist, distDeRetrato, computeCurvaSeries, defaultRepId, defaultBlId,
-  carregarBlVisivel, carregarRepVisivel, carregarMesRef, mesAtualKey,
+  agregarDist, distDeRetrato, computeCurvaSeries, defaultBlId,
+  carregarBlVisivel, carregarMesRef, mesAtualKey,
 } from '../cronograma/curvaFisica';
 
 // Curva S de UMA obra no Dashboard Executivo — mesmo gráfico e mesmas séries da aba
-// Curva Física do Cronograma (fórmula em cronograma/curvaFisica.js). Linha de Base,
-// Reprogramação e mês de referência seguem a mesma seleção que o usuário deixou salva
-// no Cronograma daquela obra (ou o padrão, se nunca escolheu).
-export const CurvaSObra = ({ obraId, etapas = [], valorVinculadoMap = {}, custoOrcadoMap = {}, baselines = [], reprogramacoes = [] }) => {
+// Curva Física do Cronograma (fórmula em cronograma/curvaFisica.js). Linha de Base e
+// mês de referência seguem a mesma seleção que o usuário deixou salva no Cronograma.
+export const CurvaSObra = ({ obraId, etapas = [], valorVinculadoMap = {}, custoOrcadoMap = {}, baselines = [] }) => {
   const [curvaSel, setCurvaSel] = React.useState('c1');
-  const [showSerie, setShowSerie] = React.useState({ bl: true, rep: true, real: true });
+  const [showSerie, setShowSerie] = React.useState({ bl: true, real: true });
   const [showBarras, setShowBarras] = React.useState(true);
   const [showLinhas, setShowLinhas] = React.useState(true);
 
@@ -22,22 +21,19 @@ export const CurvaSObra = ({ obraId, etapas = [], valorVinculadoMap = {}, custoO
     const planned = agregarDist(computeMonthlyDist(etapas, custoOrcadoMap));
     const selMonKey = carregarMesRef(obraId) || mesAtualKey();
     const blId = carregarBlVisivel(obraId) ?? defaultBlId(baselines);
-    const repId = carregarRepVisivel(obraId) ?? defaultRepId(reprogramacoes, selMonKey);
     const activeBL = baselines.find(b => b.id === blId) || null;
-    const activeRep = reprogramacoes.find(r => r.id === repId) || null;
     const baselineDist = distDeRetrato(activeBL?.etapas || null, valorVinculadoMap);
-    const repDist = distDeRetrato(activeRep?.etapas || null, valorVinculadoMap);
-    const series = computeCurvaSeries({ months, planned, baselineDist, repDist });
+    const series = computeCurvaSeries({ months, planned, baselineDist });
     const idxSel = months.findIndex(m => m.key === selMonKey);
     return {
-      months, series, hasBL: !!baselineDist, hasRep: !!repDist,
+      months, series, hasBL: !!baselineDist,
       hasData: months.length > 0 && Object.values(planned).some(v => v > 0),
       todayIdx: months.findIndex(m => m.key === mesAtualKey()),
       selIdx: idxSel >= 0 ? idxSel : months.length - 1,
     };
-  }, [obraId, etapas, valorVinculadoMap, custoOrcadoMap, baselines, reprogramacoes]);
+  }, [obraId, etapas, valorVinculadoMap, custoOrcadoMap, baselines]);
 
-  const { months, series, hasBL, hasRep, hasData, todayIdx, selIdx } = dados;
+  const { months, series, hasBL, hasData, todayIdx, selIdx } = dados;
   const toggleSerie = (k) => setShowSerie(s => ({ ...s, [k]: !s[k] }));
 
   const legItem = (k, cor, tracejado, label, enabled = true) => (
@@ -70,7 +66,6 @@ export const CurvaSObra = ({ obraId, etapas = [], valorVinculadoMap = {}, custoO
         {hasData && (
           <div style={{ display: 'flex', gap: 14, alignItems: 'center', justifyContent: 'center', flex: 1, flexWrap: 'wrap', fontSize: 12 }}>
             {legItem('real', '#16a34a', false, 'Real')}
-            {legItem('rep', 'var(--brand)', false, 'Reprogramado', hasRep)}
             {legItem('bl', '#94a3b8', true, 'Linha de Base', hasBL)}
             <label title="Mostrar/ocultar as barras de % de cada mês"
               style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12, cursor: 'pointer', color: 'var(--text-soft)' }}>
@@ -95,12 +90,9 @@ export const CurvaSObra = ({ obraId, etapas = [], valorVinculadoMap = {}, custoO
         ) : curvaSel === 'c1' ? (
           <SCurveChart
             months={months}
-            reprogramado={hasRep ? series.repA : []}
             real={series.rrA}
             baseline={hasBL ? series.blA : null}
-            monthlyPct={series.repM}
             previstoM={series.blM}
-            replanM={hasRep ? series.repM : []}
             execM={series.rrM}
             showBarras={showBarras}
             showLines={showLinhas}

@@ -68,7 +68,7 @@ const fmtPct2 = (v) => v.toLocaleString('pt-BR', { minimumFractionDigits: 2, max
 const GROUP_BLOCKED_FIELDS = new Set(['inicio', 'fim', 'avanco', 'custo', 'custoRealizado', 'duracaoDias']);
 
 export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChange, hiddenCols = EMPTY_HIDDEN_COLS, onHiddenColsChange, rowHeights: rowHeightsProp = EMPTY_ROW_HEIGHTS, onRowHeightsChange, obraId, undo, redo, canUndo = true, canRedo = true, vinculos = [], orcamentoItensMap = {}, readOnly = false, onConflitoOk, onConflitoOkDesfazer, isAdmin = false,
-  baselines = [], reprogramacoes = [], onCriarBaseline, onGerenciarBaselines, onSalvarRep, onGerenciarReps, onFeriados, onOutlineLevel, onProjectInfo, onDataInicioProjeto,
+  baselines = [], onCriarBaseline, onGerenciarBaselines, onFeriados, onOutlineLevel, onProjectInfo, onDataInicioProjeto,
   pavimentosSalvos = [], onPavimentosCriados, onPavimentoExcluir, onSalvarOrdemPavimentos,
   obraNome = 'Projeto', showProjSummary = false, showSummaryTasks = true, onToggleProjSummary, onToggleSummaryTasks,
   filtroResp = '', setFiltroResp,
@@ -4317,23 +4317,6 @@ export const ListaInterativa = ({ etapas, onCommit, customCols, onCustomColsChan
                           </div>
                         </div>
                         <div style={caption}>Linha de base</div>
-                      </div>
-                    )}
-                    {!readOnly && (
-                      <div style={groupBox}>
-                        <div style={groupContent}>
-                          <div style={rowStyle}>
-                            <button style={cmdBtn} onClick={onSalvarRep} title="Salvar o estado atual como reprogramação">
-                              <Icon name="clock" size={13} /> Salvar reprogramação
-                            </button>
-                          </div>
-                          <div style={rowStyle}>
-                            <button style={{ ...cmdBtn, opacity: reprogramacoes.length ? 1 : 0.5 }} disabled={!reprogramacoes.length} onClick={onGerenciarReps} title="Gerenciar reprogramações">
-                              <Icon name="layers" size={13} /> Gerenciar
-                            </button>
-                          </div>
-                        </div>
-                        <div style={caption}>Reprogramação</div>
                       </div>
                     )}
                     <div style={groupBox}>
