@@ -2905,12 +2905,32 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
       // Sanitiza restrições com tipo definido mas sem data (estado inválido de bug anterior)
       // e re-aplica scheduling para recuperar posições corrompidas
       const sanitizarERecuperar = (lista) => {
-        const sem_data = lista.map(e =>
+        // Fix 1: restricaoTipo definido sem data (bug antigo)
+        let arr = lista.map(e =>
           (e.restricaoTipo && e.restricaoTipo !== 'asap' && !e.restricaoData)
             ? { ...e, restricaoTipo: 'asap' }
             : e
         );
-        return autoScheduleFromDeps(sem_data);
+        // Fix 2: restantes com SNET legado — trocar por dep TI no irmão executado.
+        // Versões anteriores usavam SNET para evitar sobreposição com o executado; agora
+        // usamos um dep direto, e o SNET causava folga artificial quando o predecessor
+        // terminava antes do primeiro dia do mês seguinte.
+        arr = arr.map(e => {
+          if (!(e.etapa || '').endsWith('(restante)')) return e;
+          if (e.restricaoTipo !== 'snet') return e;
+          const fechado = arr.find(
+            x => x.parentId === e.parentId && (x.etapa || '').endsWith('(executado)')
+          );
+          if (!fechado) return e;
+          if ((e.dep || []).some(d => (typeof d === 'string' ? d : d.id) === fechado.id)) return e;
+          return {
+            ...e,
+            dep: [...(e.dep || []), { id: fechado.id, tipo: 'TI', lag: 0 }],
+            restricaoTipo: 'asap',
+            restricaoData: null,
+          };
+        });
+        return autoScheduleFromDeps(arr);
       };
 
       if (db) {
