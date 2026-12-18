@@ -773,8 +773,7 @@ export function reprogramarRestante(etapaId, etapas) {
   // dependendo do %, e travava especificamente quando o último dia trabalhado caía no
   // fim do mês (esse offset virava dia 1, e nextMonthStartOffset somava mais um mês em
   // cima, pulando pra 2 meses à frente do que devia).
-  const proxMes    = nextMonthStartOffset(target.inicio);
-  const proxMesISO = offsetToISO(proxMes);
+  const proxMes = nextMonthStartOffset(target.inicio);
 
   const dur            = target.dur || 1;
   const custo          = target.custo || 0;
@@ -818,8 +817,11 @@ export function reprogramarRestante(etapaId, etapas) {
     isGroup: false,
     inicio: proxMes, dur: restanteDur,
     avanco: 0, status: 'upcoming',
-    dep: cloneDep(),
-    restricaoTipo: 'snet', restricaoData: proxMesISO,
+    // Dep no fechado garante que o restante nunca começa antes do executado terminar,
+    // sem precisar de SNET. O SNET causava folga artificial quando o predecessor
+    // terminava antes do primeiro dia do mês seguinte.
+    dep: [...cloneDep(), { id: fechadoId, tipo: 'TI', lag: 0 }],
+    restricaoTipo: 'asap', restricaoData: null,
     custo: restanteCusto, custoRealizado: restanteCustoRealizado,
     fator_peso: Math.max(0, 100 - perc), valorVinculadoFixo: null,
     modo: 'auto',
