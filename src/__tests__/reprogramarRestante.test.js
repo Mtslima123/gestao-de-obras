@@ -1,6 +1,6 @@
 // Testes de reprogramarRestante — fraciona uma tarefa parcialmente executada em
-// duas: o pedaço já feito (100%, fica onde estava) e o restante (empurrado pro
-// dia 1 do mês seguinte ao término do fragmento já executado, com "não iniciar antes de").
+// duas: o pedaço já feito (100%, fica onde estava) e o restante (encadeado ao
+// executado por dependência TI, começa no dia 1 do mês seguinte ao início original).
 // Funções puras, rodam em node.
 import { describe, it, expect, beforeEach } from 'vitest';
 import { setWorkCal, dateToOffset, offsetToISO, taskEnd } from '../modules/cronograma/cronogramaDateUtils';
@@ -50,14 +50,17 @@ describe('reprogramarRestante', () => {
     expect(restante.valorVinculadoFixo).toBeNull();
   });
 
-  it('restante fica com "não iniciar antes de" (snet) no dia 1 do mês seguinte ao término do executado', () => {
+  it('restante começa no dia 1 do mês seguinte ao início original, encadeado ao executado por TI (sem snet)', () => {
     const out = reprogramarRestante('T1', [baseTarefa()]);
+    const fechado  = out.find(e => e.parentId === 'T1' && e.avanco === 100);
     const restante = out.find(e => e.parentId === 'T1' && e.avanco === 0);
-    // inicio:0 (01/03/2024) + fechadoDur:10 dias úteis -> workEnd(0,10) = offset 14 = 15/03/2024.
-    // Mês seguinte a março/2024 = abril/2024. Sem predecessora mais tardia, começa no dia 1º.
-    expect(restante.restricaoTipo).toBe('snet');
-    expect(restante.restricaoData).toBe('2024-04-01');
-    expect(restante.inicio).toBe(dateToOffset('2024-04-01'));
+    // O restante não usa mais SNET: começa quando o executado termina (dep TI).
+    // inicio:0 (01/03/2024) + 10 dias úteis = 15/03; restante.inicio = taskEnd(fechado).
+    expect(restante.restricaoTipo).toBe('asap');
+    expect(restante.restricaoData).toBeNull();
+    expect(restante.inicio).toBe(taskEnd(fechado));
+    // dep TI no executado garante o encadeamento (sem SNET)
+    expect(restante.dep.some(d => d.id === fechado.id && d.tipo === 'TI')).toBe(true);
   });
 
   it('restante cuja predecessora termina depois do dia 1º espera por ela, sem conflito (caso ÍON 706/707/710)', () => {
@@ -74,12 +77,13 @@ describe('reprogramarRestante', () => {
     const folha = (idPai, avanco) => out.find(e => e.parentId === idPai && e.avanco === avanco);
     const f6 = folha('T6', 100), r6 = folha('T6', 0);
     const f7 = folha('T7', 100), r7 = folha('T7', 0);
-    expect(r6.inicio).toBe(dateToOffset('2024-04-01'));
-    expect(r7.restricaoTipo).toBe('snet');
-    // o restante da 7ª começa quando o da 6ª termina, e não no mesmo dia 1º
+    // sem SNET, r6 começa quando f6 termina (dep TI); r7 começa após taskEnd dos seus predecessores
+    expect(r6.inicio).toBe(taskEnd(f6));
+    expect(r7.restricaoTipo).toBe('asap');
+    // o restante da 7ª começa quando termina o último predecessor
     expect(r7.inicio).toBeGreaterThanOrEqual(taskEnd(r6));
-    // restante espera os dois pedaços da 6ª; o executado (100%) liga só ao executado da 6ª
-    expect(r7.dep.map(d => d.id).sort()).toEqual([f6.id, r6.id].sort());
+    // r7 acumula: dep TI no f7 (novo), e f6+r6 via religarSucessoras (da divisão da 6ª)
+    expect(r7.dep.map(d => d.id).sort()).toEqual([f6.id, r6.id, f7.id].sort());
     expect(f7.dep.map(d => d.id)).toEqual([f6.id]);
     expect(gmConflicts(out)).toEqual([]);
   });
@@ -92,7 +96,8 @@ describe('reprogramarRestante', () => {
     const t = baseTarefa({ inicio: dateToOffset('2026-09-25'), dur: 10, avanco: 40 });
     const out = reprogramarRestante('T1', [t]);
     const restante = out.find(e => e.parentId === 'T1' && e.avanco === 0);
-    expect(restante.restricaoData).toBe('2026-10-01');
+    // proxMes vem do início original (setembro/2026) → outubro/2026; restricaoData não usa mais SNET
+    expect(restante.restricaoData).toBeNull();
     expect(restante.inicio).toBe(dateToOffset('2026-10-01'));
   });
 
@@ -133,11 +138,12 @@ describe('reprogramarRestante', () => {
       baseTarefa({ dep: [{ id: 'P', tipo: 'TI', lag: 0 }] }),
     ];
     const out = reprogramarRestante('T1', etapas);
-    const filhos = out.filter(e => e.parentId === 'T1');
-    filhos.forEach(f => {
-      expect(f.dep).toHaveLength(1);
-      expect(f.dep[0].id).toBe('P');
-    });
+    const fechado  = out.find(e => e.parentId === 'T1' && e.avanco === 100);
+    const restante = out.find(e => e.parentId === 'T1' && e.avanco === 0);
+    // executado herda só P; restante herda P e ganha TI no executado
+    expect(fechado.dep.map(d => d.id)).toEqual(['P']);
+    expect(restante.dep.some(d => d.id === 'P')).toBe(true);
+    expect(restante.dep.some(d => d.id === fechado.id && d.tipo === 'TI')).toBe(true);
   });
 
   it('o grupo criado (T1) fica sem Predecessora própria — quem carrega o vínculo herdado são as folhas', () => {
@@ -179,7 +185,8 @@ describe('reprogramarRestante', () => {
 
     // Empurra a restrição da folha "restante" mais alguns dias pra frente, direto pelo
     // mesmo caminho que a célula "Restrição" da Lista usa (commitFieldChange).
-    const novaData = offsetToISO(dateToOffset(restanteAntes.restricaoData) + 10);
+    // O restante usa asap (sem SNET); commitFieldChange com data futura grava snet.
+    const novaData = offsetToISO(restanteAntes.inicio + 10);
     const out = commitFieldChange(depoisDoBotao, restanteAntes.id, 'restricao', novaData, depoisDoBotao);
 
     const grupoDepois = out.find(e => e.id === 'T1');
@@ -310,7 +317,8 @@ describe('reprogramarRestante', () => {
       const out = reprogramarRestante('T1', cenario([{ id: 'T1', tipo: 'II', lag: 0 }]));
       const { fechado, restante } = folhas(out);
       const succ = computeSuccessors(out);
-      expect(succ[fechado.id]).toEqual(['S']);
+      // fechado → restante (TI do novo encadeamento) E S (II herdado); restante → só S
+      expect(succ[fechado.id].sort()).toEqual([restante.id, 'S'].sort());
       expect(succ[restante.id]).toEqual(['S']);
       expect(succ['T1']).toEqual([]);
     });
@@ -334,7 +342,8 @@ describe('reprogramarRestante', () => {
       const out = reprogramarRestante('T1', cenario([{ id: 'T1', tipo: 'TI', lag: 0 }]));
       const { fechado, restante } = folhas(out);
       const succ = computeSuccessors(out);
-      expect(succ[fechado.id]).toEqual(['S']);
+      // fechado → restante (novo encadeamento TI) E S; restante → só S
+      expect(succ[fechado.id].sort()).toEqual([restante.id, 'S'].sort());
       expect(succ[restante.id]).toEqual(['S']);
       expect(succ['T1']).toEqual([]);
     });

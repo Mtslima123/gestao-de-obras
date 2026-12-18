@@ -126,8 +126,12 @@ describe('Reprogramar restante não altera o ID de ninguém (caso Enfiação Puc
     // P=1, ORIG=2, folha executada=3, folha restante=4, S=5, Z=6
     expect(formatDepList(s.dep, out, linhas)).toBe('3; 4');
     const folhas = out.filter(e => e.parentId === 'ORIG');
+    const fechado  = folhas.find(f => f.avanco === 100);
+    const restante = folhas.find(f => f.avanco === 0);
     const succ = computeSuccessors(out);
-    folhas.forEach(f => expect(succ[f.id].map(id => linhas[id])).toEqual([5]));
+    // executado → S e restante (restante tem TI no executado); restante → só S
+    expect(succ[fechado.id].map(id => linhas[id]).sort((a,b)=>a-b)).toEqual([4, 5]);
+    expect(succ[restante.id].map(id => linhas[id])).toEqual([5]);
   });
 
   it('digitar o número da linha de uma folha nova na Predecessora de outra tarefa resolve para a folha certa', () => {
