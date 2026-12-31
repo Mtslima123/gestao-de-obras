@@ -1786,9 +1786,9 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
             // maxWidth nas células). Confirmado via reprodução isolada antes de aplicar.
             const totalTableW = ACT_W + PROD_W + months.length * MON_W;
             return (
-              // A folga à direita (coluna Total + barra de rolagem da outra tabela) deixa as duas
+              // A folga à direita (barra de rolagem da outra tabela) deixa as duas
               // rolarem até o mesmo ponto.
-              <div style={{ width: totalTableW + 68 + 20 }}>
+              <div style={{ width: totalTableW + 20 }}>
               <table style={{ borderCollapse: 'collapse', fontSize: 12, tableLayout: 'fixed',
                 width: totalTableW, minWidth: totalTableW }}>
                 <colgroup>
@@ -1903,10 +1903,10 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
         const distRows    = visibleRows.filter(e => ((e.isGroup && !(e.nivel > 0)) || liveShown.has(e.id) || e.showInDist === true) && !isHiddenCurva(e));
         // ACT_W ajustável pelo usuário (arrasta a borda do cabeçalho Atividade) — as demais
         // colunas continuam fixas.
-        const ACT_W = distActW, VAL_W = 100, PESO_W = 64, CONC_W = 56, MON_W = 58, TOT_W = 68;
+        const ACT_W = distActW, VAL_W = 100, PESO_W = 64, CONC_W = 56, MON_W = 58;
         // Colunas congeladas: Atividade, Valor, Peso e Conc. ficam fixas à esquerda ao
         // rolar horizontal (mesma técnica das colunas congeladas da Lista) — só os meses
-        // e o Total rolam por baixo delas.
+        // rolam por baixo delas.
         const COL2_LEFT = ACT_W;
         const COL3_LEFT = ACT_W + VAL_W;
         const COL4_LEFT = ACT_W + VAL_W + PESO_W;
@@ -1965,15 +1965,14 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
                 // width explícito (não só minWidth) é necessário para o colgroup abaixo
                 // ser respeitado à risca com table-layout:fixed — ver nota na tabela
                 // "Resumo Mensal" acima.
-                width: ACT_W + VAL_W + PESO_W + CONC_W + months.length * MON_W + TOT_W,
-                minWidth: ACT_W + VAL_W + PESO_W + CONC_W + months.length * MON_W + TOT_W }}>
+                width: ACT_W + VAL_W + PESO_W + CONC_W + months.length * MON_W,
+                minWidth: ACT_W + VAL_W + PESO_W + CONC_W + months.length * MON_W }}>
                 <colgroup>
                   <col style={{ width: ACT_W }} />
                   <col style={{ width: VAL_W }} />
                   <col style={{ width: PESO_W }} />
                   <col style={{ width: CONC_W }} />
                   {months.map(m => <col key={m.key} style={{ width: MON_W }} />)}
-                  <col style={{ width: TOT_W }} />
                 </colgroup>
                 <thead>
                   <tr>
@@ -2008,17 +2007,12 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
                         position: 'sticky', top: 0, zIndex: 2, isolation: 'isolate',
                       }}>{m.label}</th>
                     ))}
-                    {/* borderLeft trocado por boxShadow: numa tabela border-collapse, uma borda
-                        crua não acompanha o translate de um elemento sticky ao rolar (mesmo bug
-                        já confirmado e corrigido em tdProd/thProdSticky no "Resumo Mensal"). */}
-                    <th style={{ ...thBase, textAlign: 'right', position: 'sticky', top: 0, zIndex: 2, isolation: 'isolate',
-                      boxShadow: 'inset 2px 0 0 0 var(--border)' }}>Total</th>
                   </tr>
                 </thead>
                 <tbody>
                   {distRows.length === 0 && (
                     <tr>
-                      <td colSpan={4 + months.length + 1}
+                      <td colSpan={4 + months.length}
                           style={{ padding: '24px 0', textAlign: 'center',
                                    color: 'var(--text-faint)', fontSize: 12 }}>
                         Nenhuma tarefa marcada — ative a coluna "Curva" na Lista.
@@ -2121,11 +2115,6 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
                             </td>
                           );
                         })}
-                        {/* Total col */}
-                        <td style={{ ...tdBase, textAlign: 'right', borderLeft: '2px solid var(--border)',
-                          fontWeight: e.isGroup ? 700 : 600, color: taskCusto > 0 ? (e.isGroup ? 'var(--text)' : 'var(--text-soft)') : 'var(--text-faint)', fontSize: 10.5 }}>
-                          {taskCusto > 0 ? '100%' : '—'}
-                        </td>
                       </tr>
                     );
                   })}
@@ -2167,9 +2156,6 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
                         </td>
                       );
                     })}
-                    <td style={{ ...tdBase, borderTop: '2px solid var(--border)',
-                      borderLeft: '2px solid var(--border)', textAlign: 'right',
-                      color: 'var(--brand)', fontSize: 10.5 }}>100%</td>
                   </tr>
                 </tfoot>
               </table>
