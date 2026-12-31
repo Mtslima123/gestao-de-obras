@@ -22,6 +22,15 @@ export function distDeRetrato(etapasRetrato, valorVinculadoMap) {
   return agregarDist(computeMonthlyDist(etapasRetrato, computeCustoOrcadoMap(etapasRetrato, valorVinculadoMap)));
 }
 
+// Distribuição mensal de uma Linha de Base: os % lançados à mão (distManual) valem sobre o
+// retrato; sem nenhum dos dois, null (não há o que comparar).
+export function distDeBaseline(baseline, valorVinculadoMap) {
+  if (!baseline) return null;
+  if (baseline.distManual && Object.keys(baseline.distManual).length > 0) return baseline.distManual;
+  if (!baseline.etapas?.length) return null;
+  return distDeRetrato(baseline.etapas, valorVinculadoMap);
+}
+
 // Séries mensais (M) e acumuladas (A), em pontos percentuais 0..100:
 //  bl  = Linha de Base (relativa ao total da própria linha de base)
 //  rr  = Real (plano ao vivo, igual ao Uso da Tarefa)
