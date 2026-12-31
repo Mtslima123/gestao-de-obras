@@ -941,6 +941,15 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
   };
+  // Os meses do "Resumo Mensal" e da "Distribuição por tarefa" andam juntos: as duas tabelas têm a
+  // mesma largura de colunas fixas e a mesma rolagem lateral.
+  const resumoScrollRef = React.useRef(null);
+  const distScrollRef = React.useRef(null);
+  const acompanharRolagem = (destinoRef) => (ev) => {
+    const destino = destinoRef.current;
+    const x = ev.currentTarget.scrollLeft;
+    if (destino && Math.abs(destino.scrollLeft - x) > 1) destino.scrollLeft = x;
+  };
   // Colapso LOCAL da tabela "Distribuição por tarefa" — não mexe no `collapsed` da Lista.
   const [collapsedCurva, setCollapsedCurva] = React.useState(() => new Set());
   // Congela o card "Distribuição por tarefa" sob a topbar ao rolar a página — mesmo mecanismo
@@ -1584,7 +1593,8 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
             <div className="card-subtitle">Linha de Base · Real · Desvios</div>
           </div>
         </div>
-        <div className="card-body" style={{ padding: 0, overflowX: 'auto' }}>
+        <div ref={resumoScrollRef} onScroll={acompanharRolagem(distScrollRef)}
+          className="card-body" style={{ padding: 0, overflowX: 'auto' }}>
           {(() => {
             const hasBL  = baselineDist != null;
             const { blM, blA, rrM, rrA, difBL } = computeSeries();
@@ -1605,7 +1615,10 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
             // ACT_W alargado de 130 pra caber sem cortar os rótulos mais longos da faixa
             // "Diferenças" ("Dif. em relação à Linha de Base — Acumulado"), que antes só
             // apareciam com reticências (o <span> interno tem overflow:hidden — ver tdAct).
-            const ACT_W = 300, MON_W = 58, PROD_W = 68;
+            // O rótulo somado à Produção ocupa o mesmo que Atividade + Valor + Peso + Conc. da
+            // "Distribuição por tarefa" (distActW + 100 + 64 + 56), para os meses ficarem alinhados.
+            const MON_W = 58, PROD_W = 68;
+            const ACT_W = distActW + 100 + 64 + 56 - PROD_W;
 
             const thBase = {
               padding: '6px 4px', fontSize: 10, fontWeight: 700,
@@ -1773,6 +1786,9 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
             // maxWidth nas células). Confirmado via reprodução isolada antes de aplicar.
             const totalTableW = ACT_W + PROD_W + months.length * MON_W;
             return (
+              // A folga à direita (coluna Total + barra de rolagem da outra tabela) deixa as duas
+              // rolarem até o mesmo ponto.
+              <div style={{ width: totalTableW + 68 + 20 }}>
               <table style={{ borderCollapse: 'collapse', fontSize: 12, tableLayout: 'fixed',
                 width: totalTableW, minWidth: totalTableW }}>
                 <colgroup>
@@ -1856,6 +1872,7 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
                   )}
                 </tbody>
               </table>
+              </div>
             );
           })()}
         </div>
@@ -1941,7 +1958,8 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
             {/* flex:1 + minHeight:0 (não maxHeight) — o card agora tem altura própria (distCardH,
                 acima); o card-body só precisa preencher o espaço restante e rolar dentro dele,
                 mesmo padrão flexbox usado no card do Gantt. */}
-            <div className="card-body" style={{ padding: 0, overflowX: 'auto', overflowY: 'auto',
+            <div ref={distScrollRef} onScroll={acompanharRolagem(resumoScrollRef)}
+              className="card-body" style={{ padding: 0, overflowX: 'auto', overflowY: 'auto',
               flex: 1, minHeight: 0 }}>
               <table style={{ borderCollapse: 'collapse', fontSize: 11, tableLayout: 'fixed',
                 // width explícito (não só minWidth) é necessário para o colgroup abaixo
