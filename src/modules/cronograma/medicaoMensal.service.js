@@ -176,6 +176,27 @@ export const medicaoMensalService = {
     return { data: data || null, error: null };
   },
 
+  // Retrato da medição na abertura (coluna previsto_abertura, migration 20261231000001). Grava
+  // uma vez só: o filtro `is null` impede sobrescrever. Como salvarAnotacoes, não leva os itens
+  // nem mexe no updated_at. `pendenteTI`: a coluna ainda não existe no banco.
+  async salvarPrevistoAbertura(obraId, mesReferencia, previsto) {
+    const { data, error } = await supabase
+      .from('medicoes_mensais')
+      .update({ previsto_abertura: previsto })
+      .eq('obra_id', obraId)
+      .eq('mes_referencia', mesReferencia)
+      .eq('status', 'rascunho')
+      .is('previsto_abertura', null)
+      .select('previsto_abertura')
+      .maybeSingle();
+    if (error) {
+      if (colunaAusente(error)) return { data: null, error, pendenteTI: true };
+      logger.error('falha ao gravar o previsto da abertura', { module: 'medicaoMensal', action: 'salvarPrevistoAbertura', obraId, mesReferencia, err: error });
+      return { data: null, error };
+    }
+    return { data: data || null, error: null };
+  },
+
   // `snapshot` (buildSnapshotFechamento) congela os valores medidos: sem isso os R$ de
   // uma medição fechada seriam recalculados se o cronograma mudasse depois.
   async fechar(obraId, mesReferencia, snapshot, fechadaPor) {

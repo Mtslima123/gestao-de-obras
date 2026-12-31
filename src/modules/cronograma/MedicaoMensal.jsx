@@ -28,8 +28,9 @@ import {
   aplicarAlteracoes, previstoDefasado, LIMITE_ANOTACAO, normalizarAnotacao, linhasDaAnotacao,
   lerAnotacao, textoPuroDaAnotacao, anotacaoTemFormato, quebrarRunsEmLinhas, siRicoDoExcel, aplicarTextoRicoNoXlsx,
   linhasPrevistoDefasado, ehDuploCliqueNaLinha, lerMemoriaMedicao, gravarMemoriaMedicao, escolherMesDaMedicao,
-  previstoDoRecorte,
+  previstoDoRecorte, montarPrevistoAbertura,
 } from './medicaoMensalPure';
+import { PrevistoAberturaModal } from './PrevistoAberturaModal';
 import { usePosicaoDaTela } from './usePosicaoDaTela';
 import { EditorAnotacao } from './EditorAnotacao';
 
@@ -903,6 +904,8 @@ export default function MedicaoMensal({
   const [exportando, setExportando] = React.useState(false);
   const [exportOpen, setExportOpen] = React.useState(false);
   const exportRef = React.useRef(null);
+  const [previstoAberto, setPrevistoAberto] = React.useState(false);
+  const [gravandoPrevisto, setGravandoPrevisto] = React.useState(false);
   // Anotação livre da medição (botão "Anotações"): a janela edita um rascunho local e só grava no Salvar.
   const [anotacaoAberta, setAnotacaoAberta] = React.useState(false);
   const [anotacaoDraft, setAnotacaoDraft] = React.useState('');
@@ -1723,6 +1726,29 @@ export default function MedicaoMensal({
     setItensTrabalho(itens);
     setIdsManuais(new Set());
     toast(`Medição de ${mesLabel(mesRefKey)} aberta`, { tone: 'success', icon: 'check' });
+    await gravarPrevisto(itens);
+  };
+
+  // Guarda o retrato da medição ("Previsto na abertura"). A falha não desfaz a abertura: só avisa.
+  const gravarPrevisto = async (itens) => {
+    const previsto = montarPrevistoAbertura(itens, etapas, {
+      valorTotalBase: itens.reduce((s, i) => s + (i.foraDoMes ? 0 : i.valor), 0),
+      numeroDe: numeroServico,
+      nomePavimento,
+    });
+    const { data, error, pendenteTI } = await medicaoMensalService.salvarPrevistoAbertura(obraId, mesRefKey, previsto);
+    if (pendenteTI) { toast('O previsto da abertura ainda não foi liberado no banco: aguardando o TI aplicar a atualização.', { tone: 'warning' }); return; }
+    if (error || !data) { toast('Não foi possível gravar o previsto da abertura.', { tone: 'warning' }); return; }
+    setRegistro(r => (r && r.mes_referencia === mesRefKey ? { ...r, previsto_abertura: data.previsto_abertura } : r));
+  };
+
+  // Medição aberta antes de o retrato existir: grava o que o cronograma mostra hoje.
+  const gravarPrevistoDeHoje = async () => {
+    if (bloqueado || gravandoPrevisto) return;
+    if (somenteConsulta || semRede) { avisarSemInternet(); return; }
+    setGravandoPrevisto(true);
+    try { await gravarPrevisto(montarDoCronograma(new Set())); }
+    finally { setGravandoPrevisto(false); }
   };
 
   // Traz as tarefas escolhidas no ModalIncluirTarefa para a lista de trabalho, sem
@@ -2451,6 +2477,11 @@ export default function MedicaoMensal({
             disabled={!registro || (anotacaoSoLeitura && !anotacaoAtual)}
             title={anotacaoAtualPura || (registro ? 'Anotações da medição' : 'Abra a medição do mês para anotar')}>
             <Icon name="message-square" size={14} className={anotacaoAtual ? 'mm-nota-flag' : ''} />Anotações
+          </button>
+          <button type="button" className="btn btn-ghost" onClick={() => setPrevistoAberto(true)}
+            disabled={!registro}
+            title={registro ? 'A medição como estava ao ser aberta' : 'Abra a medição do mês primeiro'}>
+            <Icon name="calendar" size={14} />Previsto na abertura
           </button>
           <div ref={exportRef} style={{ position: 'relative' }}>
             <button type="button" className="btn btn-ghost" onClick={() => setExportOpen(o => !o)} disabled={exportando}>
@@ -3358,6 +3389,16 @@ export default function MedicaoMensal({
           pavimentos={pavimentosParaOrdenar}
           onSalvar={onSalvarOrdemPavimentos}
           onClose={() => setOrdemPavAberto(false)}
+        />
+      )}
+
+      {previstoAberto && registro && (
+        <PrevistoAberturaModal
+          subtitulo={`${obraNome} · ${mesLabel(mesRefKey)}`}
+          previsto={registro.previsto_abertura}
+          onGravar={aberta && !readOnly ? gravarPrevistoDeHoje : null}
+          gravando={gravandoPrevisto}
+          onClose={() => setPrevistoAberto(false)}
         />
       )}
 

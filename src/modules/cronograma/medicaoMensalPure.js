@@ -990,3 +990,37 @@ export function classificarMedicaoNoBanco(registro, baseId) {
   if (registro.status !== 'rascunho') return 'fechada';
   return 'rascunho';
 }
+
+// ── Previsto na abertura ────────────────────────────────────────────────────────────
+// Retrato da medição como ela nasce: a árvore inteira e os totais já calculados. Quem
+// exibe não consulta o cronograma, então reprogramar depois não muda nada aqui.
+export function montarPrevistoAbertura(itens, etapas, {
+  valorTotalBase, numeroDe = (l) => l.wbs, nomePavimento = (p) => p, geradoEm = new Date().toISOString(),
+}) {
+  const linhas = computeArvoreMedicao(itens, etapas, valorTotalBase).map(l => {
+    const comum = {
+      tipo: l.tipo, id: l.id, nivel: l.nivel, numero: numeroDe(l), descricao: l.descricao,
+      dataInicio: l.dataInicio, dataTermino: l.dataTermino, duracaoDias: l.duracaoDias, valor: l.valor,
+    };
+    if (l.tipo === 'grupo') return { ...comum, peso: l.peso, exec: l.exec, med: l.med };
+    return {
+      ...comum,
+      pavimento: nomePavimento(l.pavimento),
+      peso: (l.foraDoMes || !valorTotalBase) ? 0 : (l.valor / valorTotalBase) * 100,
+      exec: l.percExecutado,
+      med: l.percMedido,
+    };
+  });
+  return { geradoEm, linhas, totais: computeTotaisMedicao(itens, valorTotalBase) };
+}
+
+// Linhas à vista com os grupos de `recolhidos` fechados. A lista é plana e em ordem de
+// árvore: tudo o que vem depois de um grupo fechado, em nível mais fundo, é dele.
+export function linhasVisiveisDoPrevisto(linhas, recolhidos) {
+  let fechadoNoNivel = null;
+  return (linhas || []).filter(l => {
+    if (fechadoNoNivel != null && l.nivel > fechadoNoNivel) return false;
+    fechadoNoNivel = l.tipo === 'grupo' && recolhidos.has(l.id) ? l.nivel : null;
+    return true;
+  });
+}
