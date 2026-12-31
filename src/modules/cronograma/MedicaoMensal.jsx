@@ -891,6 +891,14 @@ export default function MedicaoMensal({
   // naquele nível — ver alternarGrupo.
   const [nivelEstrutura, setNivelEstrutura] = React.useState(lembrado?.nivelEstrutura ?? '');
 
+  // "Ocultar tarefas pai": só as tarefas, sem as linhas de grupo. Preferência de tela, salva no
+  // navegador. Não vale no modo foco mobile, que não tem o botão.
+  const [ocultarPais, setOcultarPais] = React.useState(() => localStorage.getItem('crono_medicao_ocultar_pais') === '1');
+  React.useEffect(() => {
+    try { localStorage.setItem('crono_medicao_ocultar_pais', ocultarPais ? '1' : '0'); } catch { /* ignore */ }
+  }, [ocultarPais]);
+  const semPais = ocultarPais && !mobileView;
+
   // Recolher a faixa de filtros/ações — mesma ideia do ribbon da Lista, só que aqui é um
   // toggle único (sem abas). Persistido por navegador (não por obra: é preferência de tela).
   const [filtrosRecolhidos, setFiltrosRecolhidos] = React.useState(() => localStorage.getItem('crono_medicao_filtros_recolhidos') === '1');
@@ -1366,16 +1374,20 @@ export default function MedicaoMensal({
       : [],
     [fechada, registro, etapas, mesRefKey, monthlyDist, wbsMap, disciplinaInfo, weightOverride]
   );
-  const linhas = React.useMemo(
-    () => computeArvoreMedicao(filtradas, etapas, valorTotalBase, collapsed),
-    [filtradas, etapas, valorTotalBase, collapsed]
-  );
   // Árvore sem colapso nenhum: base do seletor de níveis e do aplicarNivel. A `linhas`
   // não serve porque um grupo colapsado esconde os descendentes, e o nível mais fundo
   // sumiria da lista de opções conforme o usuário recolhe.
   const arvoreCompleta = React.useMemo(
     () => computeArvoreMedicao(filtradas, etapas, valorTotalBase, new Set()),
     [filtradas, etapas, valorTotalBase]
+  );
+  // O que a tela (e a exportação) mostra. Sem as tarefas pai, sai da árvore toda aberta: um grupo
+  // recolhido não pode esconder tarefa de uma lista que não mostra o grupo.
+  const linhas = React.useMemo(
+    () => (semPais
+      ? arvoreCompleta.filter(l => l.tipo === 'item').map(l => ({ ...l, nivel: 0 }))
+      : computeArvoreMedicao(filtradas, etapas, valorTotalBase, collapsed)),
+    [semPais, arvoreCompleta, filtradas, etapas, valorTotalBase, collapsed]
   );
   // Nível das "etapas de topo" pro accordion mobile: normalmente nível 0, mas várias
   // obras têm um único grupo-raiz tipo "Resumo" envolvendo o cronograma inteiro (peso
@@ -2569,8 +2581,8 @@ export default function MedicaoMensal({
               árvore deixa de estar uniformemente naquele nível. */}
           <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
             <span style={filtroLabelSt}>Estrutura</span>
-            <select className="input" value={nivelEstrutura} style={{ minWidth: 150 }}
-              title="Expandir ou recolher a estrutura por nível"
+            <select className="input" value={nivelEstrutura} style={{ minWidth: 150 }} disabled={semPais}
+              title={semPais ? 'Mostre as tarefas pai para usar a estrutura' : 'Expandir ou recolher a estrutura por nível'}
               onChange={e => { const v = e.target.value; if (v !== '') aplicarNivel(Number(v)); }}>
               <option value="" disabled>Escolher…</option>
               <option value="0">Expandir tudo</option>
@@ -2580,6 +2592,10 @@ export default function MedicaoMensal({
               ))}
             </select>
           </label>
+          <button type="button" className="btn btn-ghost" style={{ alignSelf: 'flex-end' }}
+            aria-pressed={ocultarPais} onClick={() => setOcultarPais(v => !v)}>
+            {ocultarPais ? 'Mostrar tarefas pai' : 'Ocultar tarefas pai'}
+          </button>
           {totais.qtd > 0 && (
             <span className="badge" style={{ alignSelf: 'flex-end', height: 32, display: 'inline-flex', alignItems: 'center' }}
               title="Tarefas marcadas como vistas (check ao lado da descrição). Digitar um % medido também marca como visto.">
