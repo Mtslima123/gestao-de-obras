@@ -2970,16 +2970,17 @@ export default function MedicaoMensal({
             Itens do cronograma agendados para {mesLabel(mesRefKey)}{registro?.updated_at ? ` · atualizado em ${new Date(registro.updated_at).toLocaleString('pt-BR')}` : ''}
           </div>
 
-          {/* Histórico: medições já fechadas, com os valores congelados no fechamento. */}
+          {/* Histórico: medições já fechadas, com os valores congelados no fechamento.
+              A folga embaixo evita que a última linha fique colada no fim da rolagem. */}
           {fechadas.length > 0 && (
-            <div style={{ borderTop: '1px solid var(--border)' }}>
+            <div style={{ borderTop: '1px solid var(--border)', paddingBottom: 48 }}>
               <div style={{ padding: '14px 16px', display: 'flex', alignItems: 'center', gap: 8 }}>
                 <div style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text)' }}>Medições fechadas</div>
                 <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>valores congelados no fechamento</span>
               </div>
-              {/* Acima de 10 meses fechados a tabela vira scroll (10 linhas + cabeçalho ~ 290px),
+              {/* Acima de 7 meses fechados a tabela vira scroll (7 linhas + cabeçalho ~ 218px),
                   senão a página cresce sem fim conforme os fechamentos se acumulam. */}
-              <div style={{ overflowX: 'auto', overflowY: 'auto', maxHeight: fechadas.length > 10 ? 290 : undefined }}>
+              <div style={{ overflowX: 'auto', overflowY: 'auto', maxHeight: fechadas.length > 7 ? 218 : undefined }}>
                 <table className="tbl tbl-lista" style={{ '--lista-row-h': '26px' }}>
                   <thead>
                     <tr>
