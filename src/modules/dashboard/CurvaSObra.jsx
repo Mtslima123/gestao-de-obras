@@ -4,12 +4,12 @@ import { SCurveChart2 } from '../cronograma/SCurveChart2';
 import { getMonthRange, computeMonthlyDist } from '../cronograma/scheduleEngine';
 import {
   agregarDist, distDeBaseline, computeCurvaSeries, defaultBlId,
-  carregarBlVisivel, carregarMesRef, mesAtualKey,
+  carregarBlVisivel, mesAtualKey,
 } from '../cronograma/curvaFisica';
 
 // Curva S de UMA obra no Dashboard Executivo — mesmo gráfico e mesmas séries da aba
-// Curva Física do Cronograma (fórmula em cronograma/curvaFisica.js). Linha de Base e
-// mês de referência seguem a mesma seleção que o usuário deixou salva no Cronograma.
+// Curva Física do Cronograma (fórmula em cronograma/curvaFisica.js). A Linha de Base
+// é a salva no Cronograma; o mês de referência é sempre o atual.
 export const CurvaSObra = ({ obraId, etapas = [], valorVinculadoMap = {}, custoOrcadoMap = {}, baselines = [] }) => {
   const [curvaSel, setCurvaSel] = React.useState('c1');
   const [showSerie, setShowSerie] = React.useState({ bl: true, real: true });
@@ -19,7 +19,7 @@ export const CurvaSObra = ({ obraId, etapas = [], valorVinculadoMap = {}, custoO
   const dados = React.useMemo(() => {
     const months = getMonthRange(etapas);
     const planned = agregarDist(computeMonthlyDist(etapas, custoOrcadoMap));
-    const selMonKey = carregarMesRef(obraId) || mesAtualKey();
+    const selMonKey = mesAtualKey();
     const blId = carregarBlVisivel(obraId) ?? defaultBlId(baselines);
     const activeBL = baselines.find(b => b.id === blId) || null;
     const baselineDist = distDeBaseline(activeBL, valorVinculadoMap);
