@@ -10,6 +10,7 @@ import { medicaoMensalService } from "./medicaoMensal.service";
 import { moverSelecionados, moverSelecionadosPara, moverSelecionadosExtremo, intervaloNaLista } from "../../utils/pavimentos";
 import { passoDeRolagem } from "./listaAutoScroll";
 import { itemValor } from "../financeiro/vinculoService";
+import { lerFeriadosDaPlanilha } from "./feriadosImportPure";
 import { destinoSugerido, etapasSemExcluidas, idsExcluidos, opcoesDeDestino, podeConfirmar, vinculosAfetados } from "./exclusaoTarefasPure";
 
 // ─── ExcluirTarefasModal ──────────────────────────────────────────────────────
@@ -2249,6 +2250,41 @@ export const FeriadosModal = ({ cfg, onChange, onClose }) => {
   const [editKey, setEditKey]   = React.useState(null); // data original em edição
   const [editDate, setEditDate] = React.useState('');
   const [editDesc, setEditDesc] = React.useState('');
+  // Importação: acrescenta só as datas novas, numa única mudança (um passo no desfazer).
+  const arquivoRef = React.useRef(null);
+  const [importando, setImportando] = React.useState(false);
+  const importar = async (file) => {
+    if (!file) return;
+    setImportando(true);
+    try {
+      const XLSX = await import('xlsx');
+      const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' });
+      const matriz = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '' });
+      const { novos, repetidas, invalidas } = lerFeriadosDaPlanilha(matriz, dias, { base1904: !!wb.Workbook?.WBProps?.date1904 });
+      if (novos.length) onChange({ ...cfg, dias: [...dias, ...novos].sort((a, b) => a.data.localeCompare(b.data)) });
+      const partes = [`${novos.length} feriado(s) importado(s)`];
+      if (repetidas) partes.push(`${repetidas} já cadastrado(s)`);
+      if (invalidas.length) partes.push(`linha(s) ignorada(s): ${invalidas.slice(0, 8).join(', ')}${invalidas.length > 8 ? '…' : ''}`);
+      toast(partes.join(' · '), { tone: novos.length && !invalidas.length ? 'success' : 'warning', icon: novos.length ? 'check' : 'alert' });
+    } catch {
+      toast('Não foi possível ler o arquivo. Use um Excel (.xlsx ou .xls).', { tone: 'danger', icon: 'alert' });
+    } finally {
+      setImportando(false);
+      if (arquivoRef.current) arquivoRef.current.value = '';
+    }
+  };
+  const baixarModelo = async () => {
+    try {
+      const XLSX = await import('xlsx');
+      const ws = XLSX.utils.aoa_to_sheet([['Data', 'Descrição'], ['25/12/2026', 'Natal']]);
+      ws['!cols'] = [{ wch: 14 }, { wch: 34 }];
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Feriados');
+      XLSX.writeFile(wb, 'modelo-feriados.xlsx');
+    } catch {
+      toast('Não foi possível gerar o modelo.', { tone: 'danger', icon: 'alert' });
+    }
+  };
   const startEdit = (d) => { setEditKey(d.data); setEditDate(d.data); setEditDesc(d.descricao || ''); };
   const saveEdit = () => {
     if (!editDate) return;
@@ -2281,6 +2317,18 @@ export const FeriadosModal = ({ cfg, onChange, onClose }) => {
           <input type="checkbox" checked={!!cfg.sabadoUtil} onChange={() => onChange({ ...cfg, sabadoUtil: !cfg.sabadoUtil })} />
           Trabalhar aos sábados (sábado conta como dia útil)
         </label>
+
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          <button type="button" className="btn btn-ghost" onClick={() => arquivoRef.current?.click()} disabled={importando}>
+            <Icon name="upload" size={14} />{importando ? 'Importando…' : 'Importar Excel'}
+          </button>
+          <button type="button" className="btn btn-ghost" onClick={baixarModelo}>
+            <Icon name="download" size={14} />Baixar modelo
+          </button>
+          <span className="text-muted" style={{ fontSize: 12 }}>Colunas: Data e Descrição</span>
+          <input ref={arquivoRef} type="file" accept=".xlsx,.xls" style={{ display: 'none' }}
+            onChange={e => importar(e.target.files?.[0])} />
+        </div>
 
         {dias.length === 0 ? (
           <div className="text-muted" style={{ textAlign: 'center', padding: '16px 0', fontSize: 13 }}>Nenhum feriado cadastrado.</div>
