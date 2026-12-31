@@ -60,12 +60,9 @@ export function defaultBlId(baselines) {
   return baselines.reduce((best, b) => (!best || b.criadaEm > best.criadaEm) ? b : best, null)?.id ?? null;
 }
 
-// Seleção visível da Curva (Linha de Base / mês de referência), persistida por obra.
+// Linha de Base visível na Curva, persistida por obra.
 export function carregarBlVisivel(obraId) {
   try { return localStorage.getItem('crono_bl_visivel_' + obraId) || null; } catch { return null; }
-}
-export function carregarMesRef(obraId) {
-  try { return localStorage.getItem('crono_mesref_' + obraId) || null; } catch { return null; }
 }
 export function mesAtualKey() {
   const n = new Date();

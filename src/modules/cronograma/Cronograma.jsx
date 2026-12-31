@@ -25,7 +25,7 @@ import {
 import MedicaoMensal from './MedicaoMensal';
 import {
   computeCurvaSeries, defaultBlId, distDeBaseline,
-  carregarBlVisivel, carregarMesRef, mesAtualKey,
+  carregarBlVisivel, mesAtualKey,
 } from './curvaFisica';
 import {
   CriarLinhaModal, GerenciarLinhasModal, EditarBaselineMensalModal, FeriadosModal,
@@ -1016,7 +1016,7 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
     ? months.reduce((s, m) => s + (baselineDist[m.key] || 0), 0)
     : null;
 
-  // Mês de referência (selMonKey) vem por prop — persistido por obra no componente pai,
+  // Mês de referência (selMonKey) vem por prop — guardado no componente pai,
   // para sobreviver à troca de sub-aba.
 
   const [exportingPDF, setExportingPDF] = React.useState(false);
@@ -2397,8 +2397,10 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
   const [customCols,   setCustomCols]   = React.useState(() => D.cronogramaCustomCols || []);
   const [baselines,    setBaselines]    = React.useState(() => carregarBaselines(defaultObraId || ''));
   const [blVisivelId,  setBlVisivelId]  = React.useState(() => carregarBlVisivel(defaultObraId || '') ?? defaultBlId(carregarBaselines(defaultObraId || '')));
-  // Mês de referência da Curva Física — persistido por obra para sobreviver à troca de sub-aba.
-  const [selMonKey,      setSelMonKey]      = React.useState(() => carregarMesRef(defaultObraId || '') || mesAtualKey());
+  // Mês de referência da Curva Física — fica no pai para sobreviver à troca de sub-aba.
+  const [selMonKey,      setSelMonKey]      = React.useState(mesAtualKey);
+  // O mês de referência não é salvo: a tela abre sempre no mês atual, também ao trocar de obra.
+  React.useEffect(() => { setSelMonKey(mesAtualKey()); }, [obraSel]);
   // Modais de cadastro (Criar/Gerenciar linha de base, feriados, info do projeto) são
   // mutuamente exclusivos: um único estado guarda qual está aberto (ou null).
   const [activeCadastroModal, setActiveCadastroModal] = React.useState(null);
@@ -2820,7 +2822,6 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
         histRowHeightsRef.current = [lerRowHeightsLS(obraSel)];
         hidxRef.current = 0;
         setBlVisivelId(carregarBlVisivel(obraSel) ?? defaultBlId([]));
-        setSelMonKey(carregarMesRef(obraSel) || mesAtualKey());
         definirErroRede(null);
         setDadosDoAparelho(pacote.salvoEm);
         setLoadedObraId(obraSel); // por último: a Medição só monta com tudo no lugar
@@ -2842,7 +2843,6 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
         histRowHeightsRef.current = [lerRowHeightsLS(obraSel)];
         hidxRef.current = 0;
         setBlVisivelId(carregarBlVisivel(obraSel) ?? defaultBlId(cached.baselines || []));
-        setSelMonKey(carregarMesRef(obraSel) || mesAtualKey());
         definirErroRede(null); // erro de rede de outra obra não vale pra esta
         // O cache da sessão só guarda o que veio do banco (ver efeito espelho abaixo).
         delete _cronDoAparelho[obraSel];
@@ -2979,7 +2979,6 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
         setBaselines(blsMock);
         setBlVisivelId(carregarBlVisivel(obraSel) ?? defaultBlId(blsMock));
       }
-      setSelMonKey(carregarMesRef(obraSel) || mesAtualKey());
       setLoadedObraId(obraSel); // marca carga concluída — isLoading vira false
       if (reloadToastRef.current) {
         toast(reloadToastRef.current, { tone: 'success', icon: 'check' });
@@ -3014,11 +3013,6 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
       else localStorage.removeItem('crono_bl_visivel_' + obraSel);
     } catch { /* ignore */ }
   }, [blVisivelId, obraSel, loadedObraId]);
-
-  React.useEffect(() => {
-    if (!obraSel || loadedObraId !== obraSel) return;
-    try { localStorage.setItem('crono_mesref_' + obraSel, selMonKey); } catch { /* ignore */ }
-  }, [selMonKey, obraSel, loadedObraId]);
 
   // Trata o resultado de salvarCronograma (bloqueio otimista): conflito ou erro.
   // Retorna true quando houve problema (o chamador não deve exibir "sucesso").
