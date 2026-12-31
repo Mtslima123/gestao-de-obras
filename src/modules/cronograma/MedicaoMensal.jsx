@@ -2363,7 +2363,8 @@ export default function MedicaoMensal({
   }, [topbarH]);
   // Altura fixa nos dois estados: sem ela o documento não tem rolagem suficiente para
   // levar o topo do card até o gatilho de congelamento.
-  const cardH = `calc(100vh - ${topbarH + 10}px)`;
+  // Os 16px a mais deixam a borda de baixo do card à vista quando ele está preso.
+  const cardH = `calc(100vh - ${topbarH + 10 + 16}px)`;
 
   // Banda e nomes de coluna são os dois sticky; sem deslocar o segundo pelo altura do
   // primeiro, as duas faixas colidem no topo ao rolar (mesma correção da Lista).
@@ -2973,7 +2974,7 @@ export default function MedicaoMensal({
           {/* Histórico: medições já fechadas, com os valores congelados no fechamento.
               A folga embaixo evita que a última linha fique colada no fim da rolagem. */}
           {fechadas.length > 0 && (
-            <div style={{ borderTop: '1px solid var(--border)', paddingBottom: 48 }}>
+            <div style={{ borderTop: '1px solid var(--border)', paddingBottom: 16 }}>
               <div style={{ padding: '14px 16px', display: 'flex', alignItems: 'center', gap: 8 }}>
                 <div style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text)' }}>Medições fechadas</div>
                 <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>valores congelados no fechamento</span>
