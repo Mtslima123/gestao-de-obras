@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { agregarDist, computeCurvaSeries, defaultBlId, percentualPlanejadoAte } from '../modules/cronograma/curvaFisica';
+import { agregarDist, computeCurvaSeries, defaultBlId, percentualPlanejadoAte, distDeBaseline, distDeRetrato } from '../modules/cronograma/curvaFisica';
 
 const months = [{ key: '2026-09' }, { key: '2026-10' }, { key: '2026-11' }];
 
@@ -49,5 +49,24 @@ describe('percentualPlanejadoAte', () => {
   it('sem distribuição ou sem total, null', () => {
     expect(percentualPlanejadoAte(null)).toBeNull();
     expect(percentualPlanejadoAte({ '2026-09': 0 })).toBeNull();
+  });
+});
+
+describe('distDeBaseline', () => {
+  const etapas = [{ id: 't1', inicio: 0, dur: 10, custoReal: 100 }];
+
+  it('usa os % mensais lançados à mão, mesmo sem etapas', () => {
+    const distManual = { '2026-01': 40, '2026-02': 60 };
+    expect(distDeBaseline({ etapas: [], distManual }, {})).toEqual(distManual);
+  });
+
+  it('sem % manuais, calcula pelo retrato das etapas', () => {
+    expect(distDeBaseline({ etapas }, {})).toEqual(distDeRetrato(etapas, {}));
+    expect(distDeBaseline({ etapas, distManual: {} }, {})).toEqual(distDeRetrato(etapas, {}));
+  });
+
+  it('sem nada para comparar, devolve null', () => {
+    expect(distDeBaseline(null, {})).toBeNull();
+    expect(distDeBaseline({ etapas: [], distManual: {} }, {})).toBeNull();
   });
 });

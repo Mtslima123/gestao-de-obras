@@ -4,7 +4,7 @@
 // alimenta o Dashboard). Aqui só se organiza o que vira linha, coluna e cartão.
 import { fmtBRL, computeAllGroupMonthlyDist } from '../../../cronograma/scheduleEngine';
 import { offsetToISO, taskEndDisplay } from '../../../cronograma/cronogramaDateUtils';
-import { agregarDist, distDeRetrato, computeCurvaSeries, mesAtualKey } from '../../../cronograma/curvaFisica';
+import { agregarDist, distDeBaseline, computeCurvaSeries, mesAtualKey } from '../../../cronograma/curvaFisica';
 import { formatNum } from '../../../../utils/formatters';
 
 // ---- Estrutura (recolher e expandir) ----
@@ -126,7 +126,7 @@ export const montarCurva = ({
   const total = months.reduce((s, m) => s + (planned[m.key] || 0), 0);
   const temDados = months.length > 0 && Object.values(planned).some(v => v > 0);
   const lb = blVisivelId ? (baselines.find(b => b.id === blVisivelId) || null) : null;
-  const baselineDist = lb?.etapas ? distDeRetrato(lb.etapas, valorVinculadoMap) : null;
+  const baselineDist = distDeBaseline(lb, valorVinculadoMap);
   const series = computeCurvaSeries({ months, planned, baselineDist });
   const indice = months.findIndex(m => m.key === selMonKey);
   return {

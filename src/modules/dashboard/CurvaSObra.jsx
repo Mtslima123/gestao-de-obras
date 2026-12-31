@@ -3,7 +3,7 @@ import { SCurveChart } from '../cronograma/SCurveChart';
 import { SCurveChart2 } from '../cronograma/SCurveChart2';
 import { getMonthRange, computeMonthlyDist } from '../cronograma/scheduleEngine';
 import {
-  agregarDist, distDeRetrato, computeCurvaSeries, defaultBlId,
+  agregarDist, distDeBaseline, computeCurvaSeries, defaultBlId,
   carregarBlVisivel, carregarMesRef, mesAtualKey,
 } from '../cronograma/curvaFisica';
 
@@ -22,7 +22,7 @@ export const CurvaSObra = ({ obraId, etapas = [], valorVinculadoMap = {}, custoO
     const selMonKey = carregarMesRef(obraId) || mesAtualKey();
     const blId = carregarBlVisivel(obraId) ?? defaultBlId(baselines);
     const activeBL = baselines.find(b => b.id === blId) || null;
-    const baselineDist = distDeRetrato(activeBL?.etapas || null, valorVinculadoMap);
+    const baselineDist = distDeBaseline(activeBL, valorVinculadoMap);
     const series = computeCurvaSeries({ months, planned, baselineDist });
     const idxSel = months.findIndex(m => m.key === selMonKey);
     return {

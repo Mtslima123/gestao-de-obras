@@ -14,7 +14,7 @@ import { isoToBR, taskEnd, taskEndDisplay } from '../cronograma/cronogramaDateUt
 import { computeGroupValues, computeAvancoFisico, effStatus } from '../cronograma/scheduleEngine';
 import { fisicoFinanceiroService } from '../fisicoFinanceiro/fisicoFinanceiro.service';
 import { getLinhaTotal } from '../fisicoFinanceiro/fisicoFinanceiroPure';
-import { distDeRetrato, defaultBlId, carregarBlVisivel, percentualPlanejadoAte } from '../cronograma/curvaFisica';
+import { distDeBaseline, defaultBlId, carregarBlVisivel, percentualPlanejadoAte } from '../cronograma/curvaFisica';
 
 import { pavimentosFotosService } from '../../services/pavimentosFotos.service';
 import { offlineCache } from '../../services/offlineCache';
@@ -2339,7 +2339,7 @@ const ObraDetail = ({ obra, userProfile, onBack, onObraUpdate, onObraDelete, onO
     const avancoFisico = computeAvancoFisico(etapasObra, custoOrcadoMapObra);
     const blId = carregarBlVisivel(o.id) ?? defaultBlId(baselinesObra);
     const bl = baselinesObra.find(b => b.id === blId) || null;
-    const planejadoHoje = bl?.etapas ? percentualPlanejadoAte(distDeRetrato(bl.etapas, valorVinculadoMapObra)) : null;
+    const planejadoHoje = percentualPlanejadoAte(distDeBaseline(bl, valorVinculadoMapObra));
     return { avancoFisico, planejadoHoje };
   }, [etapasObra, custoOrcadoMapObra, baselinesObra, valorVinculadoMapObra, o.id]);
 

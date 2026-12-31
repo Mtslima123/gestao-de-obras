@@ -24,7 +24,7 @@ import {
 } from './scheduleEngine';
 import MedicaoMensal from './MedicaoMensal';
 import {
-  computeCurvaSeries, defaultBlId,
+  computeCurvaSeries, defaultBlId, distDeBaseline,
   carregarBlVisivel, carregarMesRef, mesAtualKey,
 } from './curvaFisica';
 import {
@@ -1005,21 +1005,12 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
   const activeBL = blVisivelId
     ? (baselines?.find(b => b.id === blVisivelId) || null)
     : null;
-  const blEtapas = activeBL?.etapas || null;
   const blNome   = activeBL?.nome   || 'Linha de Base';
 
-  const baselineDist = React.useMemo(() => {
-    if (!activeBL) return null;
-    if (activeBL.distManual && Object.keys(activeBL.distManual).length > 0)
-      return activeBL.distManual;
-    if (!blEtapas) return null;
-    const dist = computeMonthlyDist(blEtapas, computeCustoOrcadoMap(blEtapas, valorVinculadoMap));
-    const agg = {};
-    Object.values(dist).forEach(d =>
-      Object.entries(d).forEach(([k, v]) => { agg[k] = (agg[k] || 0) + v; })
-    );
-    return agg;
-  }, [activeBL, blEtapas, valorVinculadoMap]);
+  const baselineDist = React.useMemo(
+    () => distDeBaseline(activeBL, valorVinculadoMap),
+    [activeBL, valorVinculadoMap],
+  );
 
   const baselineTotal = baselineDist
     ? months.reduce((s, m) => s + (baselineDist[m.key] || 0), 0)
@@ -1112,7 +1103,7 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
         const rows = [
           titulo, subtitulo, [],
           ['', ...cabMeses],
-          bandRow(blEtapas ? blNome : 'Linha de Base'),
+          bandRow(baselineDist ? blNome : 'Linha de Base'),
           ['Mensal',    ...blM.map(frac)],
           ['Acumulado', ...blA.map(frac)],
           bandRow('Real'),
@@ -1249,7 +1240,7 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
         const c2 = curvaSel === 'c2';
         if (showLinhas && showSerie.real) leg.push({ label: c2 ? 'Executado' : 'Real', color: [22, 163, 74], dashed: false });
         if (showLinhas && showSerie.rep)  leg.push({ label: c2 ? 'Replanejado' : (hasRep ? `Reprogramado (${repNome})` : 'Reprogramado'), color: [28, 69, 132], dashed: false });
-        if (showLinhas && showSerie.bl && blEtapas) leg.push({ label: c2 ? 'Previsto (Linha de Base)' : `Linha de Base (${blNome})`, color: [148, 163, 184], dashed: true });
+        if (showLinhas && showSerie.bl && baselineDist) leg.push({ label: c2 ? 'Previsto (Linha de Base)' : `Linha de Base (${blNome})`, color: [148, 163, 184], dashed: true });
         let lx = 14; const ly = startY1 + 2;
         doc.setFontSize(8); doc.setLineWidth(0.9);
         leg.forEach(item => {
@@ -1279,7 +1270,7 @@ const CurvaFisicaView = ({ etapas, obraId, obraNome = 'Projeto', months, monthly
         startY: startY1,
         head: [['', ...cabMeses]],
         body: [
-          grpRow(blEtapas ? blNome : 'Linha de Base', [16, 43, 84]),
+          grpRow(baselineDist ? blNome : 'Linha de Base', [16, 43, 84]),
           ['Mensal',    ...blM.map(fmt)],
           ['Acumulado', ...blA.map(fmt)],
           grpRow('Real', [21, 128, 61]),
@@ -3797,7 +3788,7 @@ const CronogramaFull = ({ initialObraId, initialTab, obras = [], userProfile, hi
                 const termino = leaves.length ? offsetToDate(maxEnd).toLocaleDateString('pt-BR', { month: 'short', year: 'numeric' }) : '—';
                 return (
                   view === 'curva' ? (
-                  <div className="kpi-grid">
+                  <div className="kpi-grid cols-2">
                     <div className="kpi" style={{ padding: '18px 20px' }}>
                       <div className="kpi-label">Avanço físico</div>
                       <div className="kpi-value num" style={{ fontSize: 30, marginTop: 4 }}>{avancoTotal.toFixed(2)}<span className="unit">%</span></div>
